@@ -60,7 +60,9 @@ go test -race ./...
 HERDLINK_REAL_HERDR=/absolute/path/to/herdr go test -v -run '^TestRealHerdr$'
 ```
 
-GitHub Actions runs race tests and a pinned Herdr v0.9.5 Unix socket/real PTY test and cross-builds linux/darwin amd64/arm64. See Actions artifacts; copy matching binary, verify checksum. Test fixtures cover unauthorized access, pairing expiry and atomic consumption, revocation, forged host key, malformed frames, Noise authentication, relay reconnect and explicit terminal observation/control. No real cloud VPS or mobile device access is required for these tests.
+GitHub Actions runs race tests and a pinned Herdr v0.9.5 plugin startup/lifecycle + Unix socket/real PTY test and cross-builds linux/darwin amd64/arm64. See Actions artifacts; copy matching binary, verify checksum. Test fixtures cover unauthorized access, pairing expiry and atomic consumption, revocation, forged host key, malformed frames, Noise authentication, relay reconnect and explicit terminal observation/control. No real cloud VPS or mobile device access is required for these tests.
+
+For cross-language testing, opt into the isolated loopback TLS fixture: set `HERDLINK_INTEROP_DIR` to a new private directory, then start `go test -v -run '^TestInteropServer$' -timeout=3m`. The fixture emits only local test credentials/certificate there and uses fake Herdr; run the Android repository's opt-in JVM interop test in the same network namespace. The Android test signals completion with a `done` file. Never reuse the fixture credentials for deployment.
 
 ## Security and limitations
 

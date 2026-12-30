@@ -162,8 +162,9 @@ func startFixture(t *testing.T) (*host, *relay, string) {
 	}
 	h.api, _ = fakeAPI(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go h.run(ctx)
+	finished := make(chan struct{})
+	go func() { defer close(finished); _ = h.run(ctx) }()
+	t.Cleanup(func() { cancel(); <-finished })
 	wait := time.Now().Add(3 * time.Second)
 	for time.Now().Before(wait) {
 		r.mu.Lock()
