@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -170,6 +171,42 @@ func TestRealHerdr(t *testing.T) {
 	if e = json.NewEncoder(in).Encode(map[string]string{"type": "terminal.release"}); e != nil {
 		t.Fatal(e)
 	}
+	// An Android user opens a read-only terminal by default. Verify an actual
+	// Herdr observer delivers the current screen, not just an empty envelope.
+	observeCtx, observeStop := context.WithCancel(ctx)
+	observer, observeOut, _, e := api.terminal(observeCtx, actual.TerminalID, "observe", 120, 60)
+	if e != nil {
+		observeStop()
+		t.Fatal(e)
+	}
+	defer func() { observeStop(); _ = observeOut.Close(); _ = observer.Wait() }()
+	visible := make(chan bool, 1)
+	go func() {
+		s := scannerFor(observeOut)
+		for s.Scan() {
+			var f struct {
+				Type, Bytes   string
+				Width, Height int
+				Full          bool
+			}
+			if json.Unmarshal(s.Bytes(), &f) != nil || f.Type != "terminal.frame" {
+				continue
+			}
+			data, e := base64.StdEncoding.DecodeString(f.Bytes)
+			if e == nil && f.Width == 120 && f.Height == 60 && strings.Contains(string(data), "HERDLINK_SMOKE") {
+				select {
+				case visible <- true:
+				default:
+				}
+			}
+		}
+	}()
+	select {
+	case <-visible:
+	case <-time.After(7 * time.Second):
+		t.Fatal("real read-only observer did not render existing terminal text")
+	}
+	observeStop()
 	if out, e := exec.CommandContext(ctx, bin, "plugin", "unlink", "herdlink").CombinedOutput(); e != nil {
 		t.Fatalf("plugin unlink: %v %s", e, out)
 	}
