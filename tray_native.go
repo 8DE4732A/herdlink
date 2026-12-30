@@ -11,7 +11,6 @@ import (
 	"image"
 	"image/color"
 	"image/png"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -22,9 +21,17 @@ import (
 const trayAvailable = true
 
 // Simple programmatic two-link glyph; sharply legible at menu-bar size.
-func trayIcon() []byte {
+func trayIcon(state string) []byte {
 	im := image.NewRGBA(image.Rect(0, 0, 32, 32))
-	c := color.RGBA{R: 25, G: 135, B: 123, A: 255}
+	c := color.RGBA{R: 100, G: 113, B: 119, A: 255}
+	switch state {
+	case "Online":
+		c = color.RGBA{R: 25, G: 135, B: 90, A: 255}
+	case "Connecting", "Stopping":
+		c = color.RGBA{R: 211, G: 147, B: 30, A: 255}
+	case "Error", "Error — retrying", "Existing bridge — migrate":
+		c = color.RGBA{R: 190, G: 57, B: 57, A: 255}
+	}
 	if runtime.GOOS == "darwin" {
 		c = color.RGBA{A: 255}
 	}
@@ -35,6 +42,48 @@ func trayIcon() []byte {
 			if a || b {
 				im.SetRGBA(x, y, c)
 			}
+		}
+	}
+	// Carve a distinct status badge into the lower-right link. It is readable
+	// in macOS template monochrome as well as on the color Windows icon.
+	for y := 20; y < 32; y++ {
+		for x := 20; x < 32; x++ {
+			im.SetRGBA(x, y, color.RGBA{})
+		}
+	}
+	badge := func(x, y int) {
+		if x >= 0 && x < 32 && y >= 0 && y < 32 {
+			im.SetRGBA(x, y, c)
+		}
+	}
+	switch state {
+	case "Online":
+		for i := 0; i < 4; i++ {
+			badge(21+i, 26+i)
+			badge(21+i, 27+i)
+		}
+		for i := 0; i < 7; i++ {
+			badge(24+i, 29-i)
+			badge(24+i, 28-i)
+		}
+	case "Connecting", "Stopping":
+		for y := 22; y < 30; y++ {
+			for x := 22; x < 30; x++ {
+				dx, dy := x-26, y-26
+				if dx*dx+dy*dy >= 9 && dx*dx+dy*dy <= 18 {
+					badge(x, y)
+				}
+			}
+		}
+	case "Error", "Error — retrying", "Existing bridge — migrate":
+		for i := 0; i < 8; i++ {
+			badge(22+i, 22+i)
+			badge(22+i, 29-i)
+		}
+	default:
+		for x := 22; x < 30; x++ {
+			badge(x, 26)
+			badge(x, 27)
 		}
 	}
 	var p bytes.Buffer
@@ -49,20 +98,6 @@ func trayIcon() []byte {
 	_ = binary.Write(&ico, binary.LittleEndian, []uint32{uint32(p.Len()), 22})
 	ico.Write(p.Bytes())
 	return ico.Bytes()
-}
-func openLocal(url string) error {
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)
-	} else {
-		cmd = exec.Command("/usr/bin/open", url)
-	}
-	// No URL logs; capability is generated locally and never user-controlled.
-	if e := cmd.Start(); e != nil {
-		return e
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
 }
 func runTray(ctx context.Context) error {
 	l, e := desktopPaths()
@@ -87,8 +122,13 @@ func runTray(ctx context.Context) error {
 	}
 	defer u.close()
 	defer d.quit()
+	openUI := func(section string) {
+		if url, e := u.launchURL(section); e == nil {
+			_ = openLocal(url)
+		}
+	}
 	systray.Run(func() {
-		glyph := trayIcon()
+		glyph := trayIcon("Disabled")
 		if runtime.GOOS == "darwin" {
 			systray.SetTemplateIcon(glyph, glyph)
 		} else {
@@ -117,8 +157,8 @@ func runTray(ctx context.Context) error {
 		start.Click(func() { send("start") })
 		stop.Click(func() { send("stop") })
 		settings.Click(func() { send("open") })
-		pair.Click(func() { send("open") })
-		devices.Click(func() { send("open") })
+		pair.Click(func() { send("pair") })
+		devices.Click(func() { send("devices") })
 		quit.Click(func() { send("quit") })
 		configureTrayMenu()
 		ticker := time.NewTicker(2 * time.Second)
@@ -130,6 +170,12 @@ func runTray(ctx context.Context) error {
 			if first || s.State != last.State {
 				state.SetTitle(s.State)
 				systray.SetTooltip("HerdLink · " + s.State)
+				glyph := trayIcon(s.State)
+				if runtime.GOOS == "darwin" {
+					systray.SetTemplateIcon(glyph, glyph)
+				} else {
+					systray.SetIcon(glyph)
+				}
 			}
 			if first || s.Phones != last.Phones || s.Viewers != last.Viewers || s.Controllers != last.Controllers {
 				counters.SetTitle(fmt.Sprintf("%d phones · %d viewers · %d controllers", s.Phones, s.Viewers, s.Controllers))
@@ -169,12 +215,16 @@ func runTray(ctx context.Context) error {
 				switch a {
 				case "start":
 					if e := d.start(); e != nil {
-						_ = openLocal(u.url())
+						openUI("")
 					}
 				case "stop":
 					_ = d.stop()
 				case "open":
-					_ = openLocal(u.url())
+					openUI("")
+				case "pair":
+					openUI("pair")
+				case "devices":
+					openUI("devices")
 				case "quit":
 					d.quit()
 					systray.Quit()

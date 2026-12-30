@@ -59,7 +59,7 @@ func findHerdr() string {
 	home, _ := os.UserHomeDir()
 	var p []string
 	if runtime.GOOS == "windows" {
-		p = []string{filepath.Join(os.Getenv("LOCALAPPDATA"), "herdr", "bin", "herdr.exe"), filepath.Join(os.Getenv("LOCALAPPDATA"), "herdr", "current", "herdr.exe")}
+		p = []string{filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Herdr", "bin", "herdr.exe"), filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Herdr", "current", "herdr.exe"), filepath.Join(home, ".herdr", "packages", "standalone", "current", "herdr.exe"), filepath.Join(os.Getenv("LOCALAPPDATA"), "herdr", "bin", "herdr.exe"), filepath.Join(os.Getenv("LOCALAPPDATA"), "herdr", "current", "herdr.exe")}
 	} else {
 		p = []string{"/opt/homebrew/bin/herdr", "/usr/local/bin/herdr", filepath.Join(home, ".local", "bin", "herdr"), filepath.Join(home, ".cargo", "bin", "herdr")}
 	}

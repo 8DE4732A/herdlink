@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -184,7 +185,8 @@ func TestDesktopHTTPProtection(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer u.close()
-	c := &http.Client{Timeout: 7 * time.Second}
+	jar, _ := cookiejar.New(nil)
+	c := &http.Client{Timeout: 7 * time.Second, Jar: jar}
 	query := func(method, raw, origin, host string, v url.Values) (int, string, http.Header) {
 		t.Helper()
 		body := strings.NewReader(v.Encode())
@@ -217,6 +219,35 @@ func TestDesktopHTTPProtection(t *testing.T) {
 	}
 	if n, _, _ := query("GET", u.url(), "", "evil.example", nil); n != 404 {
 		t.Fatal(n)
+	}
+	if n, _, _ := query("GET", u.url(), "", "", nil); n != 404 {
+		t.Fatal("settings without session", n)
+	}
+	expired, e := u.launchURL("")
+	if e != nil {
+		t.Fatal(e)
+	}
+	u.mu.Lock()
+	u.launchExpiry = time.Now().Add(-time.Second)
+	u.mu.Unlock()
+	if n, _, _ := query("GET", expired, "", "", nil); n != 404 {
+		t.Fatal("expired launch token", n)
+	}
+	launch, e := u.launchURL("")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if n, _, _ := query("POST", launch, u.origin, "", nil); n != 404 {
+		t.Fatal("POST launch", n)
+	}
+	if n, _, _ := query("GET", launch, "https://evil.example", "", nil); n != 404 {
+		t.Fatal("cross-origin launch", n)
+	}
+	if n, _, _ := query("GET", launch, "", "", nil); n != 200 {
+		t.Fatal("valid launch", n)
+	}
+	if n, _, _ := query("GET", launch, "", "", nil); n != 404 {
+		t.Fatal("launch replay", n)
 	}
 	form := url.Values{"csrf": {u.token}, "action": {"save"}, "relay": {base}, "token": {testToken}, "name": {"<script>evil</script>"}, "herdr": {d.loc.herdr}}
 	for _, origin := range []string{"", "https://evil.example", "null"} {

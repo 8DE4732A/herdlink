@@ -8,15 +8,19 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	qrcode "github.com/skip2/go-qrcode"
 )
 
 type desktopUI struct {
-	d                         *desktop
-	host, origin, token, base string
-	server                    *http.Server
+	d                                                   *desktop
+	host, origin, token, base, cookieName, cookieSecret string
+	mu                                                  sync.Mutex
+	launchToken                                         string
+	launchExpiry                                        time.Time
+	server                                              *http.Server
 }
 
 func newDesktopUI(d *desktop) (*desktopUI, error) {
@@ -24,18 +28,54 @@ func newDesktopUI(d *desktop) (*desktopUI, error) {
 	if e != nil {
 		return nil, e
 	}
+	base, e := randomHex(16)
+	if e != nil {
+		return nil, e
+	}
+	cookie, e := randomHex(32)
+	if e != nil {
+		return nil, e
+	}
 	ln, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
 		return nil, e
 	}
-	u := &desktopUI{d: d, host: ln.Addr().String(), token: token}
+	u := &desktopUI{d: d, host: ln.Addr().String(), token: token, cookieName: "hl_" + base, cookieSecret: cookie}
 	u.origin = "http://" + u.host
-	u.base = "/" + u.token + "/"
+	u.base = "/" + base + "/"
 	u.server = &http.Server{Handler: u, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 8192}
 	go func() { _ = u.server.Serve(ln) }()
 	return u, nil
 }
 func (u *desktopUI) url() string { return u.origin + u.base }
+func (u *desktopUI) launchURL(section string) (string, error) {
+	token, e := randomHex(32)
+	if e != nil {
+		return "", e
+	}
+	u.mu.Lock()
+	u.launchToken = token
+	u.launchExpiry = time.Now().Add(30 * time.Second)
+	u.mu.Unlock()
+	if section != "pair" && section != "devices" {
+		section = ""
+	}
+	path := u.origin + "/launch/" + token
+	if section != "" {
+		path += "#" + section
+	}
+	return path, nil
+}
+func (u *desktopUI) redeem(r *http.Request) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.launchToken == "" || !time.Now().Before(u.launchExpiry) || !equalSecret(r.URL.Path, "/launch/"+u.launchToken) {
+		return false
+	}
+	u.launchToken = ""
+	u.launchExpiry = time.Time{}
+	return true
+}
 func (u *desktopUI) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -50,7 +90,8 @@ type desktopPage struct {
 }
 
 func (u *desktopUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Random path capability plus exact Host and POST Origin checks. Requests
+	// Single-use browser launch token, independent HttpOnly cookie, random path,
+	// exact Host and POST Origin checks. Requests
 	// from other websites cannot read or change state, even with DNS rebinding.
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -58,7 +99,25 @@ func (u *desktopUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-	if r.Host != u.host || r.URL.RawQuery != "" || r.URL.RawPath != "" || r.URL.Path != u.base {
+	if r.Host != u.host || r.URL.RawQuery != "" || r.URL.RawPath != "" {
+		http.NotFound(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/launch/") {
+		if r.Method != "GET" || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != u.origin) || !u.redeem(r) {
+			http.NotFound(w, r)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: u.cookieName, Value: u.cookieSecret, Path: u.base, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.Redirect(w, r, u.base, http.StatusSeeOther)
+		return
+	}
+	if r.URL.Path != u.base {
+		http.NotFound(w, r)
+		return
+	}
+	credential, e := r.Cookie(u.cookieName)
+	if e != nil || !equalSecret(credential.Value, u.cookieSecret) {
 		http.NotFound(w, r)
 		return
 	}
@@ -141,7 +200,7 @@ var desktopTemplate = template.Must(template.New("desktop").Parse(`<!doctype htm
 <p class="muted">Herdr session socket: <code>{{.Socket}}</code></p>
 {{if .ShareSupported}}<label><input type="checkbox" name="share" {{if .Share}}checked{{end}}> Share saved SSH machines with all paired devices</label>{{else}}<p class="muted">Sharing saved SSH machines is not supported by the Windows tray yet. Native local sessions are supported.</p>{{end}}
 <button name="action" value="save">Save settings</button></form>{{end}}</section>
-<section><h2>Pair Android device</h2>{{if eq .State "Online"}}<form method="post" action="{{.Base}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button name="action" value="pair">Generate pairing QR</button></form>{{else}}<p>Start remote access and wait until Online.</p>{{end}}
+<section id="pair"><h2>Pair Android device</h2>{{if eq .State "Online"}}<form method="post" action="{{.Base}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button name="action" value="pair">Generate pairing QR</button></form>{{else}}<p>Start remote access and wait until Online.</p>{{end}}
 {{if .Link}}<img src="{{.QR}}" alt="Single-use pairing QR"><label>Or copy this link<input value="{{.Link}}" readonly></label><p class="muted">Single-use, expires in five minutes. Do not share this link or QR with anyone else.</p>{{end}}</section>
-<section><h2>Paired devices</h2>{{range .Devices}}<div class="device"><div>{{.Name}}<br><span class="muted">{{.Added}}</span></div><form method="post" action="{{$.Base}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="device" value="{{.ID}}"><button name="action" value="revoke" class="danger">Revoke</button></form></div>{{else}}<p>No paired devices yet.</p>{{end}}</section>{{end}}
+<section id="devices"><h2>Paired devices</h2>{{range .Devices}}<div class="device"><div>{{.Name}}<br><span class="muted">{{.Added}}</span></div><form method="post" action="{{$.Base}}"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="device" value="{{.ID}}"><button name="action" value="revoke" class="danger">Revoke</button></form></div>{{else}}<p>No paired devices yet.</p>{{end}}</section>{{end}}
 </main></body></html>`))
