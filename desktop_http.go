@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"html/template"
+	"mime"
 	"net"
 	"net/http"
 	"strings"
@@ -122,22 +123,24 @@ func (u *desktopUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != "GET" && r.Method != "POST" {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "Method not allowed. Reopen HerdLink settings from the tray.", http.StatusMethodNotAllowed)
 		return
 	}
 	if r.Method == "GET" && r.Header.Get("Origin") != "" && r.Header.Get("Origin") != u.origin {
-		w.WriteHeader(http.StatusForbidden)
+		http.Error(w, "Request rejected. Reopen HerdLink settings from the tray and try again.", http.StatusForbidden)
 		return
 	}
 	p := desktopPage{Base: u.base, CSRF: u.token}
 	if r.Method == "POST" {
-		if r.Header.Get("Origin") != u.origin || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
-			w.WriteHeader(http.StatusForbidden)
+		mediaType, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if r.Header.Get("Origin") != u.origin || mediaErr != nil || mediaType != "application/x-www-form-urlencoded" {
+			http.Error(w, "Request rejected. Reopen HerdLink settings from the tray and try again.", http.StatusForbidden)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
 		if r.ParseForm() != nil || !equalSecret(r.PostForm.Get("csrf"), u.token) {
-			w.WriteHeader(http.StatusForbidden)
+			http.Error(w, "Request rejected. Reopen HerdLink settings from the tray and try again.", http.StatusForbidden)
 			return
 		}
 		var e error
@@ -177,6 +180,12 @@ func (u *desktopUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	p.desktopStatus = u.d.status()
+	// HTML forms apply their document's referrer policy to Origin. The
+	// previous no-referrer policy made genuine same-origin browser POSTs
+	// carry Origin: null and caused all actions to be rejected. Preserve
+	// strict exact-Origin checks while withholding referrers cross-origin.
+	// Bootstrap and all rejected requests retain no-referrer above.
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	// Templates escape names, relay URLs and device names. Never echo the relay
 	// token in settings; the explicit one-time pairing page contains a QR only.

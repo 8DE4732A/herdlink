@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -251,7 +252,7 @@ func TestDesktopHTTPProtection(t *testing.T) {
 	}
 	form := url.Values{"csrf": {u.token}, "action": {"save"}, "relay": {base}, "token": {testToken}, "name": {"<script>evil</script>"}, "herdr": {d.loc.herdr}}
 	for _, origin := range []string{"", "https://evil.example", "null"} {
-		if n, _, _ := query("POST", u.url(), origin, "", form); n != 403 {
+		if n, body, hdr := query("POST", u.url(), origin, "", form); n != 403 || !strings.Contains(body, "Request rejected") || !strings.HasPrefix(hdr.Get("Content-Type"), "text/plain") || hdr.Get("Referrer-Policy") != "no-referrer" {
 			t.Fatal("origin", origin, n)
 		}
 	}
@@ -263,6 +264,9 @@ func TestDesktopHTTPProtection(t *testing.T) {
 	n, b, h := query("POST", u.url(), u.origin, "", form)
 	if n != 200 || !d.status().Configured || strings.Contains(b, testToken) || strings.Contains(b, "<script>evil</script>") || h.Get("Cache-Control") != "no-store" || h.Get("Access-Control-Allow-Origin") != "" {
 		t.Fatal("unsafe settings response", n)
+	}
+	if h.Get("Referrer-Policy") != "same-origin" {
+		t.Fatal("authenticated HTML must preserve same-origin POST Origin")
 	}
 	if h.Get("Content-Security-Policy") == "" {
 		t.Fatal("missing CSP")
@@ -298,4 +302,65 @@ func TestDesktopDialCancel(t *testing.T) {
 		t.Fatal("cancelled dial succeeded")
 	}
 	d.quit()
+}
+
+// This fixture is opt-in because it starts a real Playwright browser. Unlike
+// httptest's synthetic POSTs, the browser computes Origin from the document's
+// Referrer-Policy (no-referrer causes an opaque/null Origin for HTML forms).
+func TestDesktopBrowserForms(t *testing.T) {
+	if os.Getenv("HERDLINK_TEST_BROWSER") == "" {
+		t.Skip("set HERDLINK_TEST_BROWSER=chromium or webkit")
+	}
+	d, _, base := makeDesktop(t)
+	d.cfg = config{RelayURL: base, RelayToken: testToken, HostName: "Existing", HerdrBin: d.loc.herdr, Socket: d.loc.socket, Enabled: true, PluginManaged: true}
+	d.configured = true
+	if e := writePrivate(d.loc.config, d.cfg); e != nil {
+		t.Fatal(e)
+	}
+	st := diskState{d.loc.state}
+	key, e := st.key()
+	if e != nil {
+		t.Fatal(e)
+	}
+	phone := keyFor(t)
+	token, e := st.issuePair()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := st.authorize(phone.Public, token, "Fixture Phone"); e != nil {
+		t.Fatal(e)
+	}
+	u, e := newDesktopUI(d)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer u.close()
+	launch, e := u.launchURL("")
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	python := os.Getenv("HERDLINK_TEST_PYTHON")
+	if python == "" {
+		python = "python3"
+	}
+	cmd := exec.CommandContext(ctx, python, "desktop/tests/forms.py")
+	cmd.Env = append(os.Environ(), "HERDLINK_TEST_LAUNCH="+launch)
+	out, e := cmd.CombinedOutput()
+	if e != nil {
+		t.Fatalf("browser regression: %v\n%s", e, out)
+	}
+	t.Logf("%s", out)
+	keyAfter, e := st.key()
+	if e != nil || b64(key.Public) != b64(keyAfter.Public) {
+		t.Fatal("migration changed Host identity")
+	}
+	if st.known(phone.Public) || d.status().Running || d.status().Legacy {
+		t.Fatal("browser actions did not persist")
+	}
+	var saved config
+	if e := readPrivate(d.loc.config, &saved); e != nil || saved.HostName != "Browser verified" || saved.Enabled || saved.PluginManaged || !saved.DesktopManaged || saved.RelayToken != testToken {
+		t.Fatal("browser configuration not persisted correctly")
+	}
 }
