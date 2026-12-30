@@ -2,12 +2,9 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -15,11 +12,15 @@ import (
 )
 
 const maxHosts = 64
+const maxPendingAuth = 32
 const maxConnections = 16
 
 type relay struct {
 	mu        sync.Mutex
-	tokenHash [32]byte
+	token     []byte
+	authSlots chan struct{}
+	pending   map[*websocket.Conn]struct{}
+	closed    bool
 	hosts     map[string]*relayHost
 	up        websocket.Upgrader
 	rateMu    sync.Mutex
@@ -41,10 +42,10 @@ type relayPair struct {
 func (p *relayPair) close() { p.once.Do(func() { close(p.done); p.client.Close() }) }
 
 func newRelay(token string) *relay {
-	return &relay{credits: 64, last: time.Now(), tokenHash: sha256.Sum256([]byte(token)), hosts: make(map[string]*relayHost), up: websocket.Upgrader{HandshakeTimeout: ioTimeout, CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }}}
+	return &relay{credits: 64, last: time.Now(), token: []byte(token), authSlots: make(chan struct{}, maxPendingAuth), pending: make(map[*websocket.Conn]struct{}), hosts: make(map[string]*relayHost), up: websocket.Upgrader{HandshakeTimeout: ioTimeout, CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }}}
 }
 func (r *relay) ServeHTTP(w http.ResponseWriter, q *http.Request) {
-	if q.URL.Path == "/health" {
+	if q.URL.Path == "/health" && q.Method == http.MethodGet && q.URL.RawQuery == "" {
 		w.Write([]byte("ok\n"))
 		return
 	}
@@ -52,54 +53,70 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		http.Error(w, "websocket required", http.StatusUpgradeRequired)
 		return
 	}
-	bearer := q.Header.Get("Authorization")
-	if !strings.HasPrefix(bearer, "Bearer ") {
-		http.Error(w, "unauthorized", 401)
+	if q.URL.RawPath != "" || len(q.Header.Values("Authorization")) != 0 || q.URL.ForceQuery {
+		http.Error(w, "invalid admission", 400)
 		return
 	}
-	digest := sha256.Sum256([]byte(strings.TrimPrefix(bearer, "Bearer ")))
-	if subtle.ConstantTimeCompare(digest[:], r.tokenHash[:]) != 1 {
-		http.Error(w, "unauthorized", 401)
+	ro, e := parseRoute(q.URL.Path, q.URL.RawQuery)
+	if e != nil {
+		http.Error(w, "invalid admission", 400)
 		return
 	}
+	// Cap unauthenticated upgrades and handshakes before any WS allocation or
+	// expensive I/O. No routing identity is reserved or looked up at this stage.
 	if !r.allowUpgrade(time.Now()) {
 		http.Error(w, "too many connections", 429)
 		return
 	}
-	id := q.URL.Query().Get("host_id")
-	if !hostPattern.MatchString(id) {
-		http.Error(w, "invalid host", 400)
+	select {
+	case r.authSlots <- struct{}{}:
+	default:
+		http.Error(w, "too many pending connections", 429)
 		return
 	}
-	switch q.URL.Path {
-	case "/v1/host":
-		r.host(w, q, id)
-	case "/v1/client":
-		r.client(w, q, id)
-	case "/v1/data":
-		r.data(w, q, id)
-	default:
-		http.NotFound(w, q)
-	}
-}
-func (r *relay) upgrade(w http.ResponseWriter, q *http.Request) *websocket.Conn {
 	c, e := r.up.Upgrade(w, q, nil)
 	if e != nil {
-		return nil
-	}
-	c.SetReadLimit(maxFrame)
-	return c
-}
-func (r *relay) host(w http.ResponseWriter, q *http.Request, id string) {
-	r.mu.Lock()
-	if r.hosts[id] != nil || len(r.hosts) >= maxHosts {
-		r.mu.Unlock()
-		http.Error(w, "host unavailable", 409)
+		<-r.authSlots
 		return
 	}
-	c := r.upgrade(w, q)
-	if c == nil {
+	defer c.Close()
+	r.mu.Lock()
+	if r.closed {
 		r.mu.Unlock()
+		<-r.authSlots
+		return
+	}
+	r.pending[c] = struct{}{}
+	r.mu.Unlock()
+	e = relayAuthServer(c, r.token, ro)
+	r.mu.Lock()
+	delete(r.pending, c)
+	closed := r.closed
+	r.mu.Unlock()
+	<-r.authSlots
+	if e != nil {
+		closePolicy(c, websocket.ClosePolicyViolation, "relay authentication failed")
+		return
+	}
+	if closed {
+		return
+	}
+	// relay.auth.ok has already been sent, but no route was exposed before
+	// success. Registry and pairing are bounded independently of auth slots.
+	switch ro.path {
+	case "/v1/host":
+		r.host(c, ro.hostID)
+	case "/v1/client":
+		r.client(c, ro.hostID)
+	case "/v1/data":
+		r.data(c, ro.hostID, ro.connectionID)
+	}
+}
+func (r *relay) host(c *websocket.Conn, id string) {
+	r.mu.Lock()
+	if r.closed || r.hosts[id] != nil || len(r.hosts) >= maxHosts {
+		r.mu.Unlock()
+		closePolicy(c, websocket.CloseTryAgainLater, "host unavailable")
 		return
 	}
 	h := &relayHost{control: c, pairs: make(map[string]*relayPair)}
@@ -128,22 +145,16 @@ func (r *relay) host(w http.ResponseWriter, q *http.Request, id string) {
 		return
 	}
 }
-func (r *relay) client(w http.ResponseWriter, q *http.Request, id string) {
+func (r *relay) client(c *websocket.Conn, id string) {
 	r.mu.Lock()
 	h := r.hosts[id]
-	if h == nil || len(h.pairs) >= maxConnections {
+	if r.closed || h == nil || len(h.pairs) >= maxConnections {
 		r.mu.Unlock()
-		http.Error(w, "host unavailable", 503)
+		closePolicy(c, websocket.CloseTryAgainLater, "host unavailable")
 		return
 	}
 	cid, e := randomHex(16)
 	if e != nil {
-		r.mu.Unlock()
-		http.Error(w, "unavailable", 503)
-		return
-	}
-	c := r.upgrade(w, q)
-	if c == nil {
 		r.mu.Unlock()
 		return
 	}
@@ -203,22 +214,16 @@ func (r *relay) client(w http.ResponseWriter, q *http.Request, id string) {
 	go pipe(c, d)
 	pipe(d, c)
 }
-func (r *relay) data(w http.ResponseWriter, q *http.Request, id string) {
-	cid := q.URL.Query().Get("connection_id")
+func (r *relay) data(d *websocket.Conn, id, cid string) {
 	r.mu.Lock()
 	h := r.hosts[id]
 	var p *relayPair
 	if h != nil {
 		p = h.pairs[cid]
 	}
-	if p == nil || p.data != nil {
+	if r.closed || p == nil || p.data != nil {
 		r.mu.Unlock()
-		http.Error(w, "unknown connection", 404)
-		return
-	}
-	d := r.upgrade(w, q)
-	if d == nil {
-		r.mu.Unlock()
+		closePolicy(d, websocket.CloseTryAgainLater, "connection unavailable")
 		return
 	}
 	p.data = d
@@ -230,6 +235,10 @@ func (r *relay) data(w http.ResponseWriter, q *http.Request, id string) {
 func (r *relay) close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closed = true
+	for c := range r.pending {
+		c.Close()
+	}
 	for _, h := range r.hosts {
 		h.control.Close()
 		for _, p := range h.pairs {
@@ -280,4 +289,8 @@ func (r *relay) allowUpgrade(now time.Time) bool {
 	}
 	r.credits--
 	return true
+}
+
+func closePolicy(c *websocket.Conn, code int, message string) {
+	_ = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, message), time.Now().Add(time.Second))
 }

@@ -237,7 +237,7 @@ func TestSecureRelayAndHerdrRPC(t *testing.T) {
 	h, r, base := startFixture(t)
 	phone := keyFor(t)
 	// Admission token cannot be omitted or guessed.
-	if c, e := dialWS(base, "/v1/client", "bad", url.Values{"host_id": []string{idFor(h.key.Public)}}); e == nil {
+	if c, e := dialWS(base, "/v1/client", strings.Repeat("x", 64), url.Values{"host_id": []string{idFor(h.key.Public)}}); e == nil {
 		c.Close()
 		t.Fatal("admitted bad token")
 	}
@@ -379,13 +379,15 @@ func TestCipherTampering(t *testing.T) {
 	}
 }
 func TestRelayURLAndDimensions(t *testing.T) {
-	for _, s := range []string{"http://example.org", "ws://example.org", "wss://example.org/a", "wss://user@example.org", "wss://example.org?q=a"} {
+	for _, s := range []string{"http://example.org", "ftp://example.org", "wss://example.org/a", "wss://user@example.org", "wss://example.org?q=a", "ws://127.0.0.1:0", "ws://localhost:65536", "ws://localhost?", "ws://localhost/#", "ws://localhost/%2f"} {
 		if _, e := validateRelayURL(s); e == nil {
 			t.Fatal(fmt.Sprintf("unsafe URL %s", s))
 		}
 	}
-	if _, e := validateRelayURL("wss://example.org:443"); e != nil {
-		t.Fatal(e)
+	for _, s := range []string{"wss://example.org:443", "ws://203.0.113.8:8789", "ws://[2001:db8::1]:8789", "ws://localhost/"} {
+		if _, e := validateRelayURL(s); e != nil {
+			t.Fatalf("valid URL %s: %v", s, e)
+		}
 	}
 	if validSize(10000, 24) {
 		t.Fatal("unbounded viewport")

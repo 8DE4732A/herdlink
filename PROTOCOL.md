@@ -1,18 +1,44 @@
-# HerdLink wire protocol v1
+# HerdLink wire protocol v1 (relay admission v2)
 
-The relay retains no user content, keys, pairings, conversation or durable route records. Host and Android establish outbound TLS WebSockets to it. The relay needs an operator-provisioned random admission secret; it must run behind a WSS TLS reverse proxy. It holds transient routing IDs and one bounded WebSocket message per forwarding direction, and does not log requests or their payloads.
+The relay retains no user content, end-to-end keys, pairings, conversation or durable route records. Hosts and Android establish outbound WebSockets over either explicitly configured `ws://IP:port` or `wss://host[:port]` with normal TLS certificate verification. No automatic downgrade or redirect. It needs only the operator-provisioned, high-entropy random admission secret. It holds transient routing IDs and one bounded WebSocket message per forwarding direction, and does not log requests or their payloads.
 
-## Relay endpoints
+## Relay endpoints and admission
 
-All require `Authorization: Bearer <relay token>`; clients must use WSS with normal certificate verification. Host ID is the first 16 bytes of SHA-256 of its 32-byte static X25519 public key, lowercase hex.
+Host ID is the first 16 bytes of SHA-256 of its 32-byte static X25519 public key, lowercase hex.
 
 - Host control: GET `/v1/host?host_id=<id>`.
 - Android: GET `/v1/client?host_id=<id>`.
 - Host data: GET `/v1/data?host_id=<id>&connection_id=<id>`.
-- Relay sends control text `{"type":"connect","connection_id":"<id>"}`. Host opens matching data socket. Relay sends both sides text `{"type":"ready"}`, after which only binary data relayed.
-- One online control socket per host ID, up to 64 hosts and 16 data connections per host. Global authorized upgrade rate limited to 10 per second, burst 64. No routing history. Relay sends ping control frames; peer must pong. On host control loss, all its streams close; reconnect and restore from a fresh snapshot, never replay mutations.
 
-Host IDs are routing identifiers, not authenticators: a holder of the admission secret could delay/deny service by impersonating a route, but the device pins the real Host public key. Relay admission protection and E2E identity verification are separate. The relay can see identifiers, traffic timing and encrypted frame sizes.
+Every endpoint (WS and WSS) requires admission v2 **after** the WS upgrade and before any routing identity is published or looked up. No raw/encoded admission secret in headers or query; legacy Authorization headers are rejected, and no bearer fallback exists. Query must supply exactly the required keys, one each; identifiers are 32 lowercase hex digits. Reject duplicate, malformed or extra fields.
+
+1. Dialer generates 32 cryptographically random bytes (`client_nonce`, 64 lowercase hex), sends text JSON `{"type":"relay.hello","client_nonce":"..."}`.
+2. Relay generates independent fresh 32 cryptographically random bytes (`server_nonce`, 64 lowercase hex). Sends `{"type":"relay.challenge","server_nonce":"...","proof":"..."}`, where proof is the server HMAC below.
+3. Dialer verifies the relay proof in constant time before returning its own proof. Sends `{"type":"relay.proof","proof":"..."}` containing the client HMAC.
+4. Relay verifies the client proof in constant time, sends `{"type":"relay.auth.ok"}`. Only then proceeds to routing. Invalid or unsupported messages, proofs or timeouts close the connection; failed admission uses close 1008 (oversize may close 1009). A successfully admitted but unavailable route closes 1013.
+
+HMAC-SHA256 key is the original configured admission secret as UTF-8 bytes. Message is exactly these seven UTF-8 fields joined by a single LF (0x0a), with no trailing LF:
+
+```
+herdlink-relay-auth-v2
+<server or client, literal proof role>
+<endpoint path, e.g. /v1/client>
+<host_id>
+<connection_id, empty string for host/client>
+<client_nonce>
+<server_nonce>
+```
+
+Proof is the 32-byte HMAC encoded as 64 lowercase hex digits. Every socket has new nonces; transcript binds proof role and complete route to prevent reflection/replay across connections. Compare validated proof bytes with constant-time HMAC equality. A JSON message is one WS text frame/message, capped at 1024 bytes; exact keys and string values only, no duplicates or trailing values. Both sides use an 8-second absolute read/write deadline for the whole admission; restore normal frame cap/deadlines after success.
+
+Reference vector: ASCII key `0123456789abcdef` repeated 4 times, path `/v1/client`, host_id `11` repeated 16, empty connection_id, client_nonce `22` repeated 32, server_nonce `33` repeated 32. Server proof is `db2e3927bd50873ce856d716ae1ef5188270cb68f861480d76285f0fe8fed7d0`; client proof `bb14dd1209dc486995d0f24fca020adab982d8a128dce3fe7ed75c122e9352ab`.
+
+After admission:
+
+- Relay sends host control text `{"type":"connect","connection_id":"<id>"}`. Host opens matching data socket and performs its own admission. Relay sends both sides text `{"type":"ready"}`, after which only binary data is relayed.
+- One online control socket per host ID, up to 64 hosts and 16 data connections per host. Global upgrade rate limited before authentication to 10/s burst 64; 32 concurrent pending handshakes maximum. No pre-auth registry exposure or routing lookup. No routing history. Relay sends ping control frames; peer must pong. On host control loss all its streams close; reconnect and restore from a fresh snapshot, never replay mutations.
+
+Host IDs are routing identifiers, not authenticators: a holder of the admission secret could delay/deny service by impersonating a route, but the device pins the real Host public key. Relay admission protection and E2E identity verification are independent. Use a genuinely random admission token such as `openssl rand -hex 32`. On plain WS, observer sees connection metadata and HMAC transcripts, which permit offline guesses of weak tokens; active adversaries can proxy traffic or deny service. They cannot decrypt, impersonate pinned Noise endpoints, or forge E2E frames without the endpoint keys. WSS additionally protects transport metadata and challenge transcripts from network observers. All three components must update together: original bearer clients are intentionally incompatible.
 
 ## Pairing, Auth, encryption
 

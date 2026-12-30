@@ -29,15 +29,22 @@ func TestInteropServer(t *testing.T) {
 		t.Fatal("use fresh fixture directory")
 	}
 	r := newRelay(testToken)
-	srv := httptest.NewTLSServer(r)
+	var srv *httptest.Server
+	var base string
+	if os.Getenv("HERDLINK_INTEROP_WS") == "1" {
+		srv = httptest.NewServer(r)
+		base = "ws" + strings.TrimPrefix(srv.URL, "http")
+	} else {
+		srv = httptest.NewTLSServer(r)
+		base = "wss" + strings.TrimPrefix(srv.URL, "https")
+		cert := srv.Certificate()
+		pool := x509.NewCertPool()
+		pool.AddCert(cert)
+		saved := websocket.DefaultDialer.TLSClientConfig
+		websocket.DefaultDialer.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		defer func() { websocket.DefaultDialer.TLSClientConfig = saved }()
+	}
 	defer func() { r.close(); srv.Close() }()
-	cert := srv.Certificate()
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
-	saved := websocket.DefaultDialer.TLSClientConfig
-	websocket.DefaultDialer.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-	defer func() { websocket.DefaultDialer.TLSClientConfig = saved }()
-	base := "wss" + strings.TrimPrefix(srv.URL, "https")
 	h, e := newHost(config{RelayURL: base, RelayToken: testToken, HostName: "interop"}, stateFor(t))
 	if e != nil {
 		t.Fatal(e)
@@ -64,8 +71,10 @@ func TestInteropServer(t *testing.T) {
 	if !ok {
 		t.Fatal("fixture host failed to connect")
 	}
-	if e = os.WriteFile(filepath.Join(dir, "cert.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0600); e != nil {
-		t.Fatal(e)
+	if cert := srv.Certificate(); cert != nil {
+		if e = os.WriteFile(filepath.Join(dir, "cert.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), 0600); e != nil {
+			t.Fatal(e)
+		}
 	}
 	pair, e := h.pair()
 	if e != nil {

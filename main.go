@@ -100,7 +100,7 @@ func promptLine(reader *bufio.Reader, label, defaultValue string) (string, error
 }
 func configure(l locations, args []string) error {
 	fs := flag.NewFlagSet("configure", flag.ContinueOnError)
-	relayURL := fs.String("relay", "", "wss://relay.example.com")
+	relayURL := fs.String("relay", "", "ws://VPS_IP:8789 or wss://relay.example.com")
 	name := fs.String("name", "", "host label")
 	file := fs.String("token-file", "", "private relay token file")
 	if e := fs.Parse(args); e != nil {
@@ -157,6 +157,9 @@ func configure(l locations, args []string) error {
 	if e = validateConfig(c); e != nil {
 		return e
 	}
+	if strings.HasPrefix(c.RelayURL, "ws://") {
+		fmt.Println("Warning: direct WS exposes routing metadata and allows active network interference; Noise still protects terminal contents. Use a genuinely random relay token.")
+	}
 	if e = writePrivate(l.config, c); e != nil {
 		return e
 	}
@@ -173,7 +176,7 @@ func cli(ctx context.Context, args []string) error {
 		return nil
 	case "relay":
 		fs := flag.NewFlagSet("relay", flag.ContinueOnError)
-		listen := fs.String("listen", "127.0.0.1:8789", "listen address, place behind TLS proxy")
+		listen := fs.String("listen", "127.0.0.1:8789", "listen address; loopback for TLS proxy or explicit public bind for ws")
 		file := fs.String("token-file", "", "private relay admission token file")
 		if e := fs.Parse(args[1:]); e != nil {
 			return e
@@ -182,7 +185,8 @@ func cli(ctx context.Context, args []string) error {
 		if e != nil {
 			return e
 		}
-		fmt.Printf("HerdLink relay listening on %s (TLS proxy required)\n", *listen)
+		fmt.Printf("HerdLink relay listening on %s (HMAC-admitted WS; terminal data uses end-to-end Noise encryption)\n", *listen)
+		fmt.Println("For public WS use a high-entropy random token and firewall limits; WSS recommended where possible.")
 		return runRelay(ctx, *listen, token)
 	case "host":
 		fs := flag.NewFlagSet("host", flag.ContinueOnError)

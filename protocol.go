@@ -9,9 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,11 +42,17 @@ func equalSecret(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a)
 func b64(b []byte) string          { return base64.StdEncoding.EncodeToString(b) }
 func validateRelayURL(s string) (*url.URL, error) {
 	u, e := url.Parse(s)
-	if e != nil || u == nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return nil, errors.New("relay URL must be wss://host[:port] without path, credentials, query or fragment")
+	if e != nil || u == nil || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.ForceQuery || u.RawQuery != "" || u.RawPath != "" || u.Fragment != "" || strings.Contains(s, "#") || (u.Path != "" && u.Path != "/") || strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("relay URL must be ws:// or wss://host[:port] without path, credentials, query or fragment")
 	}
-	if u.Scheme != "wss" {
-		return nil, errors.New("relay URL must use wss://")
+	if u.Scheme != "ws" && u.Scheme != "wss" {
+		return nil, errors.New("relay URL must use ws:// or wss://")
+	}
+	if p := u.Port(); p != "" {
+		n, e := strconv.Atoi(p)
+		if e != nil || n < 1 || n > 65535 {
+			return nil, errors.New("invalid relay port")
+		}
 	}
 	return u, nil
 }
@@ -56,18 +63,32 @@ func endpoint(base string, path string, values url.Values) string {
 	return u.String()
 }
 func dialWS(base, path, token string, values url.Values) (*websocket.Conn, error) {
-	h := http.Header{}
-	h.Set("Authorization", "Bearer "+token)
+	if _, e := validateRelayURL(base); e != nil {
+		return nil, e
+	}
+	r, e := routeFor(path, values)
+	if e != nil {
+		return nil, e
+	}
+	if !validToken(token) {
+		return nil, errAdmission
+	}
 	d := *websocket.DefaultDialer
 	d.HandshakeTimeout = handshakeTimeout
-	c, r, e := d.Dial(endpoint(base, path, values), h)
-	if e != nil && r != nil {
-		r.Body.Close()
+	// Gorilla Dial returns an error on non-101 responses; never redirect or
+	// downgrade to ws. Default WSS cert verification remains enabled.
+	c, res, e := d.Dial(endpoint(base, path, values), nil)
+	if e != nil {
+		if res != nil {
+			res.Body.Close()
+		}
+		return nil, e
 	}
-	if c != nil {
-		c.SetReadLimit(maxFrame)
+	if e = relayAuthClient(c, []byte(token), r); e != nil {
+		c.Close()
+		return nil, errAdmission
 	}
-	return c, e
+	return c, nil
 }
 func writeWS(c *websocket.Conn, kind int, b []byte) error {
 	if len(b) > maxFrame {

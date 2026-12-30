@@ -6,13 +6,30 @@ A lightweight Herdr plugin (macOS/Linux) for securely observing and controlling 
 
 ## 1. Relay (VPS)
 
-Generate a random private token (e.g. `umask 077; openssl rand -hex 32 > relay.token`). Keep it private; transfer it securely to the Host once for setup. Start binary from CI build:
+Generate a **genuinely random** private token. Do not choose a memorable password: captured HMAC transcripts permit offline guessing of weak tokens, especially on direct WS. Keep the local operator-provisioned secret private (mode 0600), transfer it securely to Host once during setup:
+
+```bash
+umask 077
+openssl rand -hex 32 > relay.token
+```
+
+**Option A: Domainless direct WS (public IP, no certificate or reverse proxy needed).**
+
+```bash
+herdlink relay --listen 0.0.0.0:8789 --token-file relay.token
+```
+
+Allow TCP 8789 in the VPS firewall only as intended; apply connection/request rate limits per source at the firewall. Configure the Host with `ws://YOUR_VPS_IP:8789` (IPv6: bracket the IP). This is an explicit choice, not automatic downgrade. The token is not sent as a bearer header: all sockets use fresh mutual HMAC challenge proofs, followed by the existing end-to-end Noise XX encryption and pinned host/device keys.
+
+**Security tradeoff:** direct WS exposes routing IDs, connection metadata, sizes/timing and HMAC challenge/proof transcripts to observers. A network attacker can interfere with or relay the connection, mount denial of service, or try to guess a weak token offline. A random 256-bit token is essential. Pinned Noise still encrypts/authenticates terminal and pairing data; a network attacker without the trusted keys cannot decrypt it or inject valid encrypted terminal input. Prefer WSS when possible.
+
+**Option B: WSS with TLS reverse proxy (recommended where available).**
 
 ```bash
 herdlink relay --listen 127.0.0.1:8789 --token-file relay.token
 ```
 
-Put a TLS reverse proxy in front of relay (public WSS only). Example Caddyfile:
+Example Caddyfile:
 
 ```
 relay.example.com {
@@ -20,7 +37,11 @@ relay.example.com {
 }
 ```
 
-Do not enable access logs, request tracing, payload capture, swap/core dumps if strict no data-at-rest is required. Do not expose the relay’s plain HTTP port. Enforce per-IP connection and request rate limits at your public firewall/TLS edge (the relay has a global authenticated upgrade limiter, 10/s with burst 64). Use an OS supervisor on VPS. Relay has no DB or session cache; restart loses only transient routes; Hosts reconnect. A holder of token may mount denial of service, so use a strong random token and protect it. Token authenticates relay admission, Noise keys authenticate devices and pin Hosts end-to-end.
+Configure Host with `wss://relay.example.com` using normal certificate validation. Keep the plain port inaccessible externally in this mode. The same mutual HMAC and Noise protocols are enforced for WS and WSS; invalid certificates do not trigger fallback, and redirects are refused.
+
+Do not enable access logs, request tracing, payload capture, swap/core dumps if strict no data-at-rest is required. Relay retains no DB, user data or durable route history. Its operator admission token file is the only deployment secret it needs; route/connection metadata is transient. Enforce per-IP limits at your firewall/TLS edge (global relay upgrade limit 10/s with burst 64 **before** HMAC auth, max 32 pending handshakes, 8-second admission deadline, 1024-byte auth frame cap). Use an OS supervisor with a suitable restart policy. Relay restart drops routes but Host and App reconnect. A holder of the admission secret can mount denial of service, so protect it; device keys and host pin are still required for access.
+
+**Compatibility:** admission v2 intentionally rejects original bearer-based builds. Update Host, Relay, and Android together to matching builds. The QR/application protocol stays at v1, so existing pairing credentials can be reused when the configured relay address/token stay unchanged. If the address changes, pair with the new URI. For an already-running plugin, invoke `herdlink.stop` before upgrading and `herdlink.start` after upgrading (or reconfigure the new relay address) so the background executable is refreshed; no Herdr restart is needed.
 
 ## 2. Host plugin
 
@@ -35,7 +56,7 @@ Open plugin popup using:
 ```bash
 herdr plugin pane open --plugin herdlink --entrypoint configure
 ```
-Enter wss:// address, machine name and the VPS admission secret (hidden). This configures the current Herdr server's socket and starts a launchd (macOS) or systemd user service (Linux). If service manager is unavailable, use `herdlink host --config <private config path> --state-dir <private state path>` in a foreground terminal instead. The plugin uses per-socket config/state subdirectories; named sessions can be configured separately.
+Enter your explicit ws://IP:port or wss:// address, machine name and the VPS admission secret (hidden). This configures the current Herdr server's socket and starts a launchd (macOS) or systemd user service (Linux). If service manager is unavailable, use `herdlink host --config <private config path> --state-dir <private state path>` in a foreground terminal instead. The plugin uses per-socket config/state subdirectories; named sessions can be configured separately.
 
 Start, stop and status through Herdr:
 ```bash
@@ -61,13 +82,13 @@ go test -race ./...
 HERDLINK_REAL_HERDR=/absolute/path/to/herdr go test -v -run '^TestRealHerdr$'
 ```
 
-GitHub Actions runs race tests and a pinned Herdr v0.9.5 plugin startup/lifecycle + Unix socket/real PTY test and cross-builds linux/darwin amd64/arm64. See Actions artifacts (GitHub sign-in is required; builds expire according to repository retention). Download the matching platform artifact, unzip it, extract the included tar.gz, verify checksum and link the extracted plugin directory. Test fixtures cover unauthorized access, pairing expiry and atomic consumption, revocation, forged host key, malformed frames, Noise authentication, relay reconnect and explicit terminal observation/control. No real cloud VPS or mobile device access is required for these tests.
+GitHub Actions runs race tests and a pinned Herdr v0.9.5 plugin startup/lifecycle + Unix socket/real PTY test and cross-builds linux/darwin amd64/arm64. See Actions artifacts (GitHub sign-in is required; builds expire according to repository retention). Download the matching platform artifact, unzip it, extract the included tar.gz, verify checksum and link the extracted plugin directory. Test fixtures cover mutual HMAC reference vectors, replay, wrong route/role/token, forged relay proof, malformed/ambiguous auth, pre-auth rate/pending limits, WSS certificate rejection and no redirects, pairing expiry and atomic consumption, revocation, forged host key, malformed encrypted frames, Noise authentication, relay reconnect and explicit terminal observation/control. No real cloud VPS or mobile device access is required for these tests.
 
-For cross-language testing, opt into the isolated loopback TLS fixture: set `HERDLINK_INTEROP_DIR` to a new private directory, then start `go test -v -run '^TestInteropServer$' -timeout=3m`. The fixture emits only local test credentials/certificate there and uses fake Herdr; run the Android repository's opt-in JVM interop test in the same network namespace. The Android test signals completion with a `done` file. Never reuse the fixture credentials for deployment.
+For cross-language testing, opt into the isolated loopback TLS fixture (or set `HERDLINK_INTEROP_WS=1` to use plain WS): set `HERDLINK_INTEROP_DIR` to a new private directory, then start `go test -v -run '^TestInteropServer$' -timeout=3m`. The fixture emits only local test credentials (and certificate for WSS) there and uses fake Herdr; run the Android repository's opt-in JVM interop test in the same network namespace. The Android test signals completion with a `done` file. Never reuse the fixture credentials for deployment.
 
 ## Security and limitations
 
-- End-to-end Noise XX transport, pinned Host static key and locally authorized device keys. Credentials and device permissions never stored on VPS. Relay sees routing identifier, IPs, message sizes and timing; it cannot read terminal data.
+- End-to-end Noise XX transport, pinned Host static key and locally authorized device keys. Device identity, pairing and conversation are never stored on VPS; the operator-provisioned relay admission secret is local configuration, not transmitted raw. Relay sees routing identifier, IPs, message sizes and timing; it cannot read terminal data.
 - Host relay admission token and identity/paired devices stored in private host files. Config/token mode 0600, state dirs 0700. Only paired mobile devices may read/control terminals; treat pairing as granting substantial access to the current user account.
 - No unbounded frame, stream, or socket queue; no generic Herdr or shell RPC. Terminal control itself can type arbitrary commands into the user's own selected shell/agent. Multiple controls require explicit takeover, read-only observers cannot write. No input replay after disconnect.
 - `agent.prompt` direct RPC deliberately excluded because Herdr does not guarantee atomic occupant bindings. Use observed terminal control instead. Very large snapshots (>65KB) require narrower workspaces or a future pagination protocol; explicit error returned.
