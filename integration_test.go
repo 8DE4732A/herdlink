@@ -299,6 +299,9 @@ func TestSecureRelayAndHerdrRPC(t *testing.T) {
 		t.Fatal("observer accepted input")
 	}
 	_ = request(t, s, "c", "terminal.close", map[string]string{"stream_id": id})
+	if v = request(t, s, "missing-id", "terminal.open", map[string]any{"pane_id": "w1:p1", "mode": "control"}); v["error"] == nil {
+		t.Fatal("control accepted missing terminal_id")
+	}
 	v = request(t, s, "o2", "terminal.open", map[string]any{"pane_id": "w1:p1", "terminal_id": "term_abc", "mode": "control", "cols": 80, "rows": 24})
 	id = v["result"].(map[string]any)["stream_id"].(string)
 	_ = awaitType(t, s, "terminal.output")
@@ -443,5 +446,35 @@ func TestReconnectAndFrameLimits(t *testing.T) {
 		if e = s.Read(&v); e != nil {
 			return
 		}
+	}
+}
+
+func TestAdmissionRateBound(t *testing.T) {
+	r := newRelay(testToken)
+	now := r.last
+	for i := 0; i < 64; i++ {
+		if !r.allowUpgrade(now) {
+			t.Fatal("burst denied prematurely")
+		}
+	}
+	if r.allowUpgrade(now) {
+		t.Fatal("unbounded rate")
+	}
+	if !r.allowUpgrade(now.Add(time.Second)) {
+		t.Fatal("bucket did not refill")
+	}
+}
+func TestPluginManagedFailClosed(t *testing.T) {
+	api, _ := fakeAPI(t)
+	if api.pluginEnabled(context.Background()) {
+		t.Fatal("missing plugin was accepted")
+	}
+	h, e := newHost(config{RelayURL: "wss://invalid.invalid", PluginManaged: true}, stateFor(t))
+	if e != nil {
+		t.Fatal(e)
+	}
+	h.api = api
+	if e = h.serveControl(context.Background()); e == nil || e.Error() != "plugin disabled or Herdr unavailable" {
+		t.Fatalf("plugin guard failed: %v", e)
 	}
 }

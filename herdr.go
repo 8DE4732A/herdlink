@@ -223,3 +223,25 @@ func (h herdrAPI) terminal(ctx context.Context, terminalID, mode string, cols, r
 	}
 	return cmd, stdout, stdin, nil
 }
+
+func (h herdrAPI) pluginEnabled(ctx context.Context) bool {
+	raw, e := h.call(ctx, "plugin.list", map[string]string{"plugin_id": "herdlink"})
+	if e != nil {
+		return false
+	}
+	var res struct {
+		Plugins []struct {
+			ID      string `json:"plugin_id"`
+			Enabled bool   `json:"enabled"`
+		} `json:"plugins"`
+	}
+	if json.Unmarshal(raw, &res) != nil {
+		return false
+	}
+	for _, p := range res.Plugins {
+		if p.ID == "herdlink" && p.Enabled {
+			return true
+		}
+	}
+	return false
+}

@@ -11,15 +11,17 @@ import (
 	"io"
 	"net/url"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"time"
 )
 
 type host struct {
-	cfg   config
-	state diskState
-	key   noise.DHKey
-	api   herdrAPI
+	cfg       config
+	state     diskState
+	key       noise.DHKey
+	api       herdrAPI
+	testTrace func(string)
 }
 
 func newHost(c config, d diskState) (*host, error) {
@@ -37,6 +39,7 @@ func (h *host) dial(path, cid string) (*websocket.Conn, error) {
 	return dialWS(h.cfg.RelayURL, path, h.cfg.RelayToken, p)
 }
 func (h *host) run(ctx context.Context) error {
+	h.markRelay(false)
 	delay := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
@@ -64,15 +67,37 @@ func (h *host) run(ctx context.Context) error {
 	return nil
 }
 func (h *host) serveControl(ctx context.Context) error {
+	if h.cfg.PluginManaged && !h.api.pluginEnabled(ctx) {
+		return errors.New("plugin disabled or Herdr unavailable")
+	}
 	c, e := h.dial("/v1/host", "")
 	if e != nil {
 		return e
 	}
 	defer c.Close()
+	h.markRelay(true)
+	defer h.markRelay(false)
 	local, cancel := context.WithCancel(ctx)
 	defer cancel()
 	keepAlive(c, local.Done())
 	go func() { <-local.Done(); c.Close() }()
+	if h.cfg.PluginManaged {
+		go func() {
+			t := time.NewTicker(10 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-local.Done():
+					return
+				case <-t.C:
+					if !h.api.pluginEnabled(local) {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
 	sem := make(chan struct{}, maxConnections)
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
@@ -96,9 +121,16 @@ func (h *host) serveControl(ctx context.Context) error {
 		}
 	}
 }
+func (h *host) trace(stage string) {
+	if h.testTrace != nil {
+		h.testTrace(stage)
+	}
+}
 func (h *host) servePeer(ctx context.Context, cid string) {
+	h.trace("peer requested")
 	c, e := h.dial("/v1/data", cid)
 	if e != nil {
+		h.trace("data dial failed")
 		return
 	}
 	defer c.Close()
@@ -106,21 +138,27 @@ func (h *host) servePeer(ctx context.Context, cid string) {
 	defer cancel()
 	go func() { <-local.Done(); c.Close() }()
 	if awaitReady(c) != nil {
+		h.trace("relay match failed")
 		return
 	}
+	h.trace("relay ready")
 	s, e := noiseHandshake(c, h.key, false, nil)
 	if e != nil {
+		h.trace("Noise handshake failed")
 		return
 	}
+	h.trace("Noise handshake complete")
 	c.SetReadDeadline(time.Now().Add(handshakeTimeout))
 	var a authRequest
 	if s.Read(&a) != nil || a.Type != "auth" {
+		h.trace("auth frame unreadable")
 		return
 	}
-	if h.state.authorize(s.peer, a.PairToken, a.DeviceName) != nil {
+	if (h.cfg.PluginManaged && !h.api.pluginEnabled(local)) || h.state.authorize(s.peer, a.PairToken, a.DeviceName) != nil {
 		_ = s.Write(map[string]string{"type": "error", "code": "unauthorized", "message": "Pair this device on the host"})
 		return
 	}
+	h.trace("device authorized")
 	if s.Write(map[string]string{"type": "auth.ok"}) != nil {
 		return
 	}
@@ -200,6 +238,7 @@ func (h *host) servePeer(ctx context.Context, cid string) {
 		if !h.state.known(s.peer) {
 			return
 		}
+		h.trace("rpc " + req.Method)
 		result, after, e := p.handle(req)
 		var reply rpcResponse
 		if e != nil {
@@ -346,6 +385,9 @@ func (p *peer) handle(r rpcRequest) (any, func(), error) {
 			if q.Mode == "" {
 				q.Mode = "observe"
 			}
+			if q.Mode == "control" && q.TerminalID == "" {
+				return nil, nil, errors.New("control requires current terminal_id; refresh session list")
+			}
 			if q.Mode != "observe" && q.Mode != "control" {
 				return nil, nil, errors.New("invalid mode")
 			}
@@ -472,3 +514,12 @@ func (h *host) pair() (pairInfo, error) {
 	return pairInfo{V: 1, RelayURL: h.cfg.RelayURL, HostID: idFor(h.key.Public), HostKey: b64(h.key.Public), RelayToken: h.cfg.RelayToken, PairToken: token, HostName: h.cfg.HostName}, nil
 }
 func (h *host) String() string { return fmt.Sprintf("%s (%s)", h.cfg.HostName, idFor(h.key.Public)) }
+
+type relayStatus struct {
+	Online    bool      `json:"online"`
+	ChangedAt time.Time `json:"changed_at"`
+}
+
+func (h *host) markRelay(online bool) {
+	_ = writePrivate(filepath.Join(h.state.path, "relay-status.json"), relayStatus{Online: online, ChangedAt: time.Now().UTC()})
+}

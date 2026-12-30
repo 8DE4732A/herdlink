@@ -153,7 +153,7 @@ func configure(l locations, args []string) error {
 			token = old.RelayToken
 		}
 	}
-	c := config{RelayURL: strings.TrimSuffix(*relayURL, "/"), RelayToken: token, HostName: *name, Socket: l.socket, HerdrBin: l.herdr, Enabled: true}
+	c := config{RelayURL: strings.TrimSuffix(*relayURL, "/"), RelayToken: token, HostName: *name, Socket: l.socket, HerdrBin: l.herdr, Enabled: true, PluginManaged: old.PluginManaged || os.Getenv("HERDR_PLUGIN_ID") == "herdlink" || os.Getenv("HERDR_PLUGIN_CONFIG_DIR") != ""}
 	if e = validateConfig(c); e != nil {
 		return e
 	}
@@ -237,6 +237,12 @@ func cli(ctx context.Context, args []string) error {
 	}
 	switch args[0] {
 	case "ensure":
+		if os.Getenv("HERDR_PLUGIN_ID") == "herdlink" && !c.PluginManaged {
+			c.PluginManaged = true
+			if e = writePrivate(l.config, c); e != nil {
+				return e
+			}
+		}
 		if !c.Enabled {
 			return nil
 		}
@@ -256,6 +262,10 @@ func cli(ctx context.Context, args []string) error {
 		return stopService(l)
 	case "status":
 		fmt.Printf("Enabled: %v\nRelay: %s\nSession: %s\n", c.Enabled, c.RelayURL, c.Socket)
+		var status relayStatus
+		if readPrivate(filepath.Join(l.state, "relay-status.json"), &status) == nil {
+			fmt.Printf("Last relay state: connected=%v (%s)\n", status.Online, status.ChangedAt.Format("2006-01-02 15:04:05Z"))
+		}
 		return serviceStatus(l)
 	case "devices":
 		return diskState{l.state}.list()

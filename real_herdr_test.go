@@ -30,8 +30,25 @@ func TestRealHerdr(t *testing.T) {
 	t.Setenv("HERDR_SOCKET_PATH", socket)
 	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("HERDR_SESSION", "default")
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
+	plugin := filepath.Join(dir, "plugin")
+	if e = os.Mkdir(plugin, 0700); e != nil {
+		t.Fatal(e)
+	}
+	manifest, e := os.ReadFile("herdr-plugin.toml")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(plugin, "herdr-plugin.toml"), manifest, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if out, e := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(plugin, "herdlink"), ".").CombinedOutput(); e != nil {
+		t.Fatalf("plugin binary build: %v %s", e, out)
+	}
+	if out, e := exec.CommandContext(ctx, bin, "plugin", "link", "--enabled", plugin).CombinedOutput(); e != nil {
+		t.Fatalf("plugin link: %v %s", e, out)
+	}
 	cmd := exec.CommandContext(ctx, bin, "server")
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -49,6 +66,48 @@ func TestRealHerdr(t *testing.T) {
 			t.Fatalf("real Herdr failed to start: %v", e)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	if !api.pluginEnabled(ctx) {
+		t.Fatal("actual registered plugin not enabled")
+	}
+	until = time.Now().Add(7 * time.Second)
+	for {
+		raw, e := api.call(ctx, "plugin.log.list", map[string]any{"plugin_id": "herdlink", "limit": 10})
+		if e == nil {
+			var res struct {
+				Logs []struct{ Event, Status string } `json:"logs"`
+			}
+			if json.Unmarshal(raw, &res) == nil {
+				done := false
+				for _, log := range res.Logs {
+					if log.Event == "startup" && log.Status == "failed" {
+						t.Fatalf("actual plugin startup failed: %s", raw)
+					}
+					if log.Event == "startup" && log.Status == "succeeded" {
+						done = true
+					}
+				}
+				if done {
+					break
+				}
+			}
+		}
+		if time.Now().After(until) {
+			t.Fatalf("plugin one-shot startup not observed: %v %s", e, raw)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if out, e := exec.CommandContext(ctx, bin, "plugin", "disable", "herdlink").CombinedOutput(); e != nil {
+		t.Fatalf("plugin disable: %v %s", e, out)
+	}
+	if api.pluginEnabled(ctx) {
+		t.Fatal("disabled plugin incorrectly enabled")
+	}
+	if out, e := exec.CommandContext(ctx, bin, "plugin", "enable", "herdlink").CombinedOutput(); e != nil {
+		t.Fatalf("plugin enable: %v %s", e, out)
+	}
+	if !api.pluginEnabled(ctx) {
+		t.Fatal("reenabled plugin missing")
 	}
 	if out, e := exec.CommandContext(ctx, bin, "workspace", "create", "--cwd", dir, "--label", "herdlink-fixture").CombinedOutput(); e != nil {
 		t.Fatalf("workspace creation: %v %s", e, out)
@@ -110,5 +169,11 @@ func TestRealHerdr(t *testing.T) {
 	}
 	if e = json.NewEncoder(in).Encode(map[string]string{"type": "terminal.release"}); e != nil {
 		t.Fatal(e)
+	}
+	if out, e := exec.CommandContext(ctx, bin, "plugin", "unlink", "herdlink").CombinedOutput(); e != nil {
+		t.Fatalf("plugin unlink: %v %s", e, out)
+	}
+	if api.pluginEnabled(ctx) {
+		t.Fatal("unlinked plugin incorrectly enabled")
 	}
 }

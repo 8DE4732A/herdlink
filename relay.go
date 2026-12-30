@@ -22,6 +22,9 @@ type relay struct {
 	tokenHash [32]byte
 	hosts     map[string]*relayHost
 	up        websocket.Upgrader
+	rateMu    sync.Mutex
+	credits   float64
+	last      time.Time
 }
 type relayHost struct {
 	control *websocket.Conn
@@ -38,7 +41,7 @@ type relayPair struct {
 func (p *relayPair) close() { p.once.Do(func() { close(p.done); p.client.Close() }) }
 
 func newRelay(token string) *relay {
-	return &relay{tokenHash: sha256.Sum256([]byte(token)), hosts: make(map[string]*relayHost), up: websocket.Upgrader{HandshakeTimeout: ioTimeout, CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }}}
+	return &relay{credits: 64, last: time.Now(), tokenHash: sha256.Sum256([]byte(token)), hosts: make(map[string]*relayHost), up: websocket.Upgrader{HandshakeTimeout: ioTimeout, CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }}}
 }
 func (r *relay) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	if q.URL.Path == "/health" {
@@ -57,6 +60,10 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	digest := sha256.Sum256([]byte(strings.TrimPrefix(bearer, "Bearer ")))
 	if subtle.ConstantTimeCompare(digest[:], r.tokenHash[:]) != 1 {
 		http.Error(w, "unauthorized", 401)
+		return
+	}
+	if !r.allowUpgrade(time.Now()) {
+		http.Error(w, "too many connections", 429)
 		return
 	}
 	id := q.URL.Query().Get("host_id")
@@ -256,4 +263,21 @@ func parseConnect(b []byte) (string, error) {
 		return "", errors.New("invalid connect request")
 	}
 	return m.ConnectionID, nil
+}
+
+// Global, in-memory token bucket; per-IP abuse controls belong at the TLS edge,
+// since a reverse proxy hides the peer address. No addresses are retained.
+func (r *relay) allowUpgrade(now time.Time) bool {
+	r.rateMu.Lock()
+	defer r.rateMu.Unlock()
+	r.credits += now.Sub(r.last).Seconds() * 10
+	if r.credits > 64 {
+		r.credits = 64
+	}
+	r.last = now
+	if r.credits < 1 {
+		return false
+	}
+	r.credits--
+	return true
 }

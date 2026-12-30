@@ -17,12 +17,13 @@ import (
 )
 
 type config struct {
-	RelayURL   string `json:"relay_url"`
-	RelayToken string `json:"relay_token"`
-	HostName   string `json:"host_name"`
-	Socket     string `json:"socket"`
-	HerdrBin   string `json:"herdr_bin"`
-	Enabled    bool   `json:"enabled"`
+	RelayURL      string `json:"relay_url"`
+	RelayToken    string `json:"relay_token"`
+	HostName      string `json:"host_name"`
+	Socket        string `json:"socket"`
+	HerdrBin      string `json:"herdr_bin"`
+	Enabled       bool   `json:"enabled"`
+	PluginManaged bool   `json:"plugin_managed,omitempty"`
 }
 type trustedDevice struct {
 	Name  string    `json:"name"`

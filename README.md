@@ -20,7 +20,7 @@ relay.example.com {
 }
 ```
 
-Do not enable access logs, request tracing, payload capture, swap/core dumps if strict no data-at-rest is required. Do not expose the relay's plain HTTP port. Use an OS supervisor on VPS. Relay has no DB or session cache; restart loses only transient routes; Hosts reconnect. A holder of token may mount denial of service, so use a strong random token and protect it. Token authenticates relay admission, Noise keys authenticate devices and pin Hosts end-to-end.
+Do not enable access logs, request tracing, payload capture, swap/core dumps if strict no data-at-rest is required. Do not expose the relay’s plain HTTP port. Enforce per-IP connection and request rate limits at your public firewall/TLS edge (the relay has a global authenticated upgrade limiter, 10/s with burst 64). Use an OS supervisor on VPS. Relay has no DB or session cache; restart loses only transient routes; Hosts reconnect. A holder of token may mount denial of service, so use a strong random token and protect it. Token authenticates relay admission, Noise keys authenticate devices and pin Hosts end-to-end.
 
 ## 2. Host plugin
 
@@ -42,7 +42,7 @@ herdr plugin action invoke herdlink.start
 herdr plugin action invoke herdlink.stop
 herdr plugin action invoke herdlink.status
 ```
-Startup hook automatically ensures configured/enabled service is running once Herdr server starts; TUI attach/detach does not stop the bridge. Stop explicitly before uninstalling or disabling the plugin. Background bridge uses a private binary copy under the plugin state directory, and a per-session OS service. Do not stop/restart Herdr just to install.
+Startup hook automatically ensures configured/enabled service is running once Herdr server starts; TUI attach/detach does not stop the bridge. IMPORTANT: Stop explicitly before disabling or uninstalling the plugin to remove the OS supervisor registration. Plugin-managed hosts also fail closed if the Herdr plugin is disabled or absent (checked before connecting, at authentication and every 10 seconds while online). Background bridge uses a private binary copy under the plugin state directory, and a per-session OS service. Do not stop/restart Herdr just to install.
 
 ## 3. Pair Android
 

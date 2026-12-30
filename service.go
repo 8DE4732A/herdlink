@@ -113,7 +113,7 @@ func launchService(l locations, c config, restart bool) error {
 		for _, s := range args {
 			arr += "<string>" + html.EscapeString(s) + "</string>"
 		}
-		plist := "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>" + l.svc + "</string><key>ProgramArguments</key><array>" + arr + "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>5</integer></dict></plist>"
+		plist := "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>" + l.svc + "</string><key>ProgramArguments</key><array>" + arr + "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>ThrottleInterval</key><integer>5</integer></dict></plist>"
 		if e = writeServiceFile(file, plist); e != nil {
 			return e
 		}
