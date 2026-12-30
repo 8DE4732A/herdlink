@@ -10,20 +10,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/flynn/noise"
 )
 
 type config struct {
-	RelayURL      string `json:"relay_url"`
-	RelayToken    string `json:"relay_token"`
-	HostName      string `json:"host_name"`
-	Socket        string `json:"socket"`
-	HerdrBin      string `json:"herdr_bin"`
-	Enabled       bool   `json:"enabled"`
-	PluginManaged bool   `json:"plugin_managed,omitempty"`
+	RelayURL       string `json:"relay_url"`
+	RelayToken     string `json:"relay_token"`
+	HostName       string `json:"host_name"`
+	Socket         string `json:"socket"`
+	HerdrBin       string `json:"herdr_bin"`
+	Enabled        bool   `json:"enabled"`
+	PluginManaged  bool   `json:"plugin_managed,omitempty"`
+	DesktopManaged bool   `json:"desktop_managed,omitempty"`
 }
 type trustedDevice struct {
 	Name  string    `json:"name"`
@@ -36,25 +36,12 @@ type trustState struct {
 }
 type diskState struct{ path string }
 
-func secureDir(path string) error {
-	if e := os.MkdirAll(path, 0700); e != nil {
-		return e
-	}
-	fi, e := os.Lstat(path)
-	if e != nil {
-		return e
-	}
-	if !fi.IsDir() || fi.Mode().Perm()&0077 != 0 {
-		return errors.New("state/config directory must be private (chmod 700)")
-	}
-	return nil
-}
 func readPrivate(path string, dst any) error {
 	fi, e := os.Lstat(path)
 	if e != nil {
 		return e
 	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 || fi.Size() > 1<<20 {
+	if !fi.Mode().IsRegular() || fi.Size() > 1<<20 || !privateFile(path, fi) {
 		return errors.New("invalid private state file")
 	}
 	b, e := os.ReadFile(path)
@@ -97,16 +84,18 @@ func (d diskState) locked(fn func() error) error {
 	if e := secureDir(d.path); e != nil {
 		return e
 	}
-	f, e := os.OpenFile(filepath.Join(d.path, ".lock"), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
+	unlock, e := acquireFileLock(filepath.Join(d.path, ".lock"), false)
 	if e != nil {
 		return e
 	}
-	defer f.Close()
-	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); e != nil {
-		return e
-	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer unlock()
 	return fn()
+}
+func (d diskState) bridgeLock() (func(), error) {
+	if e := secureDir(d.path); e != nil {
+		return nil, e
+	}
+	return acquireFileLock(filepath.Join(d.path, ".bridge.lock"), true)
 }
 func (d diskState) key() (k noise.DHKey, e error) {
 	e = d.locked(func() error {

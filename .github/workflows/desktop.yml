@@ -1,0 +1,108 @@
+name: Desktop tray test and package
+on:
+  push:
+    branches: ['feature/desktop-tray']
+  pull_request:
+    branches: ['feature/mvp', main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            herdr: aarch64
+            sha: fb77c2232a05a8035421382c894392f4174e4e38a18e48af3dd0290157c3a7e2
+          - runner: macos-15-intel
+            arch: amd64
+            herdr: x86_64
+            sha: 5fb0a908ec7f6745e3e245738b06bfad56c46391c391ab3c0955fbead01f1369
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+      - name: Test core and native Herdr
+        run: |
+          go vet ./...
+          go test -race ./...
+          curl --fail --silent --show-error --location "https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-macos-${{ matrix.herdr }}" -o "$RUNNER_TEMP/herdr"
+          echo "${{ matrix.sha }}  $RUNNER_TEMP/herdr" | shasum -a 256 -c
+          chmod +x "$RUNNER_TEMP/herdr"
+          HERDLINK_REAL_DESKTOP_HERDR="$RUNNER_TEMP/herdr" go test -v -run '^TestRealDesktopHerdr$' -count=1 -timeout=130s
+      - name: Build menu bar app
+        env:
+          CGO_ENABLED: '1'
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
+        run: |
+          mkdir -p "dist/HerdLink.app/Contents/MacOS" "dist/HerdLink.app/Contents/Resources"
+          go build -trimpath -tags tray -ldflags="-s -w -X main.version=0.1.0-desktop-dev" -o "dist/HerdLink.app/Contents/MacOS/HerdLink" .
+          cp desktop/Info.plist "dist/HerdLink.app/Contents/Info.plist"
+          cp LICENSE README.md "dist/HerdLink.app/Contents/Resources/"
+          plutil -lint "dist/HerdLink.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :LSUIElement' "dist/HerdLink.app/Contents/Info.plist" | grep true
+          codesign --force --sign - --timestamp=none "dist/HerdLink.app"
+          codesign --verify --strict --verbose=2 "dist/HerdLink.app"
+          file "dist/HerdLink.app/Contents/MacOS/HerdLink"
+          "dist/HerdLink.app/Contents/MacOS/HerdLink" version
+          mkdir -p output
+          ditto -c -k --sequesterRsrc --keepParent "dist/HerdLink.app" "output/HerdLink-macos-${{ matrix.arch }}.zip"
+          (cd output && shasum -a 256 *.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HerdLink-desktop-macos-${{ matrix.arch }}
+          path: output/
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+      - name: Test core and native Windows Herdr
+        shell: pwsh
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $zip = Join-Path $env:RUNNER_TEMP herdr.zip
+          Invoke-WebRequest "https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-windows-x86_64.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'd2c6c9c971c43a0bfdde8c692a9a1a7a45c3e4807cd01ae45662b4734fac1cbf') { throw 'Herdr SHA256 mismatch' }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\herdr"
+          $bin = Get-ChildItem "$env:RUNNER_TEMP\herdr" -Recurse -Filter herdr.exe | Select-Object -First 1
+          if (-not $bin) { throw 'Pinned Windows Herdr missing' }
+          $env:HERDLINK_REAL_DESKTOP_HERDR = $bin.FullName
+          go test -v -run '^TestRealDesktopHerdr$' -count=1 -timeout=130s
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build native GUI-subsystem exe
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          New-Item -ItemType Directory dist,output | Out-Null
+          go build -trimpath -tags tray -ldflags="-s -w -H=windowsgui -X main.version=0.1.0-desktop-dev" -o dist/HerdLink.exe .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item LICENSE,README.md dist/
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path dist/HerdLink.exe))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt16($bytes, $pe+24+68) -ne 2) { throw 'Expected Windows GUI subsystem' }
+          Compress-Archive -Path dist/* -DestinationPath output/HerdLink-windows-amd64.zip
+          $file = Get-Item output/HerdLink-windows-amd64.zip
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($file.Name)" | Set-Content output/SHA256SUMS -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HerdLink-desktop-windows-amd64
+          path: output/
+          if-no-files-found: error
