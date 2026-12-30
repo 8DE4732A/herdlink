@@ -1,0 +1,187 @@
+name: Desktop tray test and package
+on:
+  push:
+    branches: ['feature/desktop-tray']
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: 0.1.0-desktop-dev
+      release_cross_arm64:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: desktop-${{ github.ref_name }}-${{ inputs.release_cross_arm64 || false }}
+  cancel-in-progress: true
+jobs:
+  browser-forms:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned browser automation
+        run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps ${{ matrix.engine }}
+      - name: Exercise real browser forms (no synthetic Origin headers)
+        env:
+          HERDLINK_TEST_BROWSER: ${{ matrix.engine }}
+        run: go test -v -run '^TestDesktopBrowserForms$' -count=1 -timeout=120s
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.release_cross_arm64 && '[{"runner":"macos-15-intel","arch":"amd64","herdr":"x86_64","sha":"5fb0a908ec7f6745e3e245738b06bfad56c46391c391ab3c0955fbead01f1369"}]' || '[{"runner":"macos-15-intel","arch":"amd64","herdr":"x86_64","sha":"5fb0a908ec7f6745e3e245738b06bfad56c46391c391ab3c0955fbead01f1369"},{"runner":"macos-15","arch":"arm64","herdr":"aarch64","sha":"fb77c2232a05a8035421382c894392f4174e4e38a18e48af3dd0290157c3a7e2"}]') }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+      - name: Test core and native Herdr
+        run: |
+          go vet ./...
+          go test -race ./...
+          curl --fail --silent --show-error --location "https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-macos-${{ matrix.herdr }}" -o "$RUNNER_TEMP/herdr"
+          echo "${{ matrix.sha }}  $RUNNER_TEMP/herdr" | shasum -a 256 -c
+          chmod +x "$RUNNER_TEMP/herdr"
+          HERDLINK_REAL_DESKTOP_HERDR="$RUNNER_TEMP/herdr" go test -v -run '^TestRealDesktopHerdr$' -count=1 -timeout=130s
+      - name: Build menu bar app
+        env:
+          CGO_ENABLED: '1'
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
+          VERSION: ${{ inputs.version || '0.1.0-desktop-dev' }}
+        run: |
+          mkdir -p "dist/HerdLink.app/Contents/MacOS" "dist/HerdLink.app/Contents/Resources"
+          go build -trimpath -tags tray -ldflags="-s -w -X main.version=$VERSION" -o "dist/HerdLink.app/Contents/MacOS/HerdLink" .
+          cp desktop/Info.plist "dist/HerdLink.app/Contents/Info.plist"
+          if [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION#v}" "dist/HerdLink.app/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION#v}" "dist/HerdLink.app/Contents/Info.plist"
+          fi
+          cp LICENSE README.md "dist/HerdLink.app/Contents/Resources/"
+          cp desktop/HerdLink.icns "dist/HerdLink.app/Contents/Resources/HerdLink.icns"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "dist/HerdLink.app/Contents/Info.plist" | grep -Fx HerdLink.icns
+          sips -s format png "dist/HerdLink.app/Contents/Resources/HerdLink.icns" --out "$RUNNER_TEMP/herdlink-icon-native.png" >/dev/null
+          test -s "$RUNNER_TEMP/herdlink-icon-native.png"
+          plutil -lint "dist/HerdLink.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :LSUIElement' "dist/HerdLink.app/Contents/Info.plist" | grep true
+          codesign --force --sign - --timestamp=none "dist/HerdLink.app"
+          codesign --verify --strict --verbose=2 "dist/HerdLink.app"
+          file "dist/HerdLink.app/Contents/MacOS/HerdLink"
+          test "$("dist/HerdLink.app/Contents/MacOS/HerdLink" version)" = "$VERSION"
+          mkdir -p output
+          ditto -c -k --sequesterRsrc --keepParent "dist/HerdLink.app" "output/HerdLink-macos-${{ matrix.arch }}.zip"
+          (cd output && shasum -a 256 *.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HerdLink-desktop-macos-${{ matrix.arch }}
+          path: output/
+          if-no-files-found: error
+      # ARM runners may be slow to allocate. Intel's Apple SDK also ships
+      # arm64 compilers; this additional signed cross-build is independently
+      # checked but not executed on the Intel runner.
+      - name: Apple Silicon fallback package from Intel runner
+        if: matrix.arch == 'amd64'
+        env:
+          CGO_ENABLED: '1'
+          GOOS: darwin
+          GOARCH: arm64
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
+          VERSION: ${{ inputs.version || '0.1.0-desktop-dev' }}
+        run: |
+          mkdir -p "cross/HerdLink.app/Contents/MacOS" "cross/HerdLink.app/Contents/Resources" cross-output
+          export CC="clang -arch arm64"
+          go build -trimpath -tags tray -ldflags="-s -w -X main.version=$VERSION" -o "cross/HerdLink.app/Contents/MacOS/HerdLink" .
+          cp desktop/Info.plist "cross/HerdLink.app/Contents/Info.plist"
+          if [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION#v}" "cross/HerdLink.app/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION#v}" "cross/HerdLink.app/Contents/Info.plist"
+          fi
+          cp LICENSE README.md "cross/HerdLink.app/Contents/Resources/"
+          cp desktop/HerdLink.icns "cross/HerdLink.app/Contents/Resources/HerdLink.icns"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "cross/HerdLink.app/Contents/Info.plist" | grep -Fx HerdLink.icns
+          sips -s format png "cross/HerdLink.app/Contents/Resources/HerdLink.icns" --out "$RUNNER_TEMP/herdlink-icon-cross.png" >/dev/null
+          test -s "$RUNNER_TEMP/herdlink-icon-cross.png"
+          test "$(lipo -archs cross/HerdLink.app/Contents/MacOS/HerdLink)" = arm64
+          plutil -lint "cross/HerdLink.app/Contents/Info.plist"
+          codesign --force --sign - --timestamp=none "cross/HerdLink.app"
+          codesign --verify --strict --verbose=2 "cross/HerdLink.app"
+          ditto -c -k --sequesterRsrc --keepParent "cross/HerdLink.app" "cross-output/HerdLink-macos-arm64.zip"
+          (cd cross-output && shasum -a 256 *.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'amd64'
+        with:
+          name: HerdLink-desktop-macos-arm64-cross
+          path: cross-output/
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+      - name: Test core and native Windows Herdr
+        shell: pwsh
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $zip = Join-Path $env:RUNNER_TEMP herdr.zip
+          Invoke-WebRequest "https://github.com/herdrdev/herdr/releases/download/v0.9.5/herdr-windows-x86_64.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'd2c6c9c971c43a0bfdde8c692a9a1a7a45c3e4807cd01ae45662b4734fac1cbf') { throw 'Herdr SHA256 mismatch' }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\herdr"
+          $bin = Get-ChildItem "$env:RUNNER_TEMP\herdr" -Recurse -Filter herdr.exe | Select-Object -First 1
+          if (-not $bin) { throw 'Pinned Windows Herdr missing' }
+          $env:HERDLINK_REAL_DESKTOP_HERDR = $bin.FullName
+          go test -v -run '^TestRealDesktopHerdr$' -count=1 -timeout=130s
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build native GUI-subsystem exe
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+          VERSION: ${{ inputs.version || '0.1.0-desktop-dev' }}
+        run: |
+          New-Item -ItemType Directory dist,output | Out-Null
+          go build -trimpath -tags tray -ldflags="-s -w -H=windowsgui -X main.version=$env:VERSION" -o dist/HerdLink.exe .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go build -trimpath -ldflags="-s -w -X main.version=$env:VERSION" -o dist/herdlink-cli.exe .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((& dist/herdlink-cli.exe version) -ne $env:VERSION) { throw 'Windows CLI version mismatch' }
+          Copy-Item LICENSE,README.md,PROTOCOL.md dist/
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path dist/HerdLink.exe))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt16($bytes, $pe+24+68) -ne 2) { throw 'Expected Windows GUI subsystem' }
+          Compress-Archive -Path dist/* -DestinationPath output/HerdLink-windows-amd64.zip
+          $file = Get-Item output/HerdLink-windows-amd64.zip
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($file.Name)" | Set-Content output/SHA256SUMS -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HerdLink-desktop-windows-amd64
+          path: output/
+          if-no-files-found: error
