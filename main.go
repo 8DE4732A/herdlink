@@ -408,6 +408,9 @@ func main() {
 	if e := cli(ctx, os.Args[1:]); e != nil {
 		if !errors.Is(e, flag.ErrHelp) {
 			fmt.Fprintln(os.Stderr, "herdlink:", e)
+			if trayAvailable && (len(os.Args) == 1 || os.Args[1] == "tray") {
+				trayStartupError(e.Error())
+			}
 			os.Exit(1)
 		}
 	}

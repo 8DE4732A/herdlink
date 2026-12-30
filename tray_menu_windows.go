@@ -5,6 +5,7 @@ package main
 import (
 	"github.com/energye/systray"
 	"golang.org/x/sys/windows"
+	"unsafe"
 )
 
 func configureTrayMenu() {
@@ -22,4 +23,14 @@ func openLocal(url string) error {
 		return e
 	}
 	return windows.ShellExecute(0, verb, target, nil, nil, windows.SW_SHOWNORMAL)
+}
+
+func trayStartupError(message string) {
+	title, _ := windows.UTF16PtrFromString("HerdLink")
+	body, e := windows.UTF16PtrFromString(message)
+	if e != nil {
+		return
+	}
+	proc := windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW")
+	_, _, _ = proc.Call(0, uintptr(unsafe.Pointer(body)), uintptr(unsafe.Pointer(title)), 0x10)
 }

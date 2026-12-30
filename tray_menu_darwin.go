@@ -17,3 +17,8 @@ func openLocal(url string) error {
 	go func() { _ = cmd.Wait() }()
 	return nil
 }
+
+func trayStartupError(message string) {
+	// Argument is passed as data, never interpolated into AppleScript.
+	_ = exec.Command("/usr/bin/osascript", "-e", "on run argv\n display alert \"HerdLink\" message (item 1 of argv) as critical\n end run", message).Run()
+}

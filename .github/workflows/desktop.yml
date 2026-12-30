@@ -2,11 +2,12 @@ name: Desktop tray test and package
 on:
   push:
     branches: ['feature/desktop-tray']
-  pull_request:
-    branches: ['feature/mvp', main]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: desktop-${{ github.ref_name }}
+  cancel-in-progress: true
 jobs:
   mac:
     strategy:
@@ -59,6 +60,34 @@ jobs:
         with:
           name: HerdLink-desktop-macos-${{ matrix.arch }}
           path: output/
+          if-no-files-found: error
+      # ARM runners may be slow to allocate. Intel's Apple SDK also ships
+      # arm64 compilers; this additional signed cross-build is independently
+      # checked but not executed on the Intel runner.
+      - name: Apple Silicon fallback package from Intel runner
+        if: matrix.arch == 'amd64'
+        env:
+          CGO_ENABLED: '1'
+          GOOS: darwin
+          GOARCH: arm64
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
+        run: |
+          mkdir -p "cross/HerdLink.app/Contents/MacOS" "cross/HerdLink.app/Contents/Resources" cross-output
+          export CC="clang -arch arm64"
+          go build -trimpath -tags tray -ldflags="-s -w -X main.version=0.1.0-desktop-dev" -o "cross/HerdLink.app/Contents/MacOS/HerdLink" .
+          cp desktop/Info.plist "cross/HerdLink.app/Contents/Info.plist"
+          cp LICENSE README.md "cross/HerdLink.app/Contents/Resources/"
+          test "$(lipo -archs cross/HerdLink.app/Contents/MacOS/HerdLink)" = arm64
+          plutil -lint "cross/HerdLink.app/Contents/Info.plist"
+          codesign --force --sign - --timestamp=none "cross/HerdLink.app"
+          codesign --verify --strict --verbose=2 "cross/HerdLink.app"
+          ditto -c -k --sequesterRsrc --keepParent "cross/HerdLink.app" "cross-output/HerdLink-macos-arm64.zip"
+          (cd cross-output && shasum -a 256 *.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'amd64'
+        with:
+          name: HerdLink-desktop-macos-arm64-cross
+          path: cross-output/
           if-no-files-found: error
   windows:
     runs-on: windows-2025
