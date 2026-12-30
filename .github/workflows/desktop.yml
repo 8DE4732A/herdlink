@@ -69,6 +69,10 @@ jobs:
           go build -trimpath -tags tray -ldflags="-s -w -X main.version=0.1.0-desktop-dev" -o "dist/HerdLink.app/Contents/MacOS/HerdLink" .
           cp desktop/Info.plist "dist/HerdLink.app/Contents/Info.plist"
           cp LICENSE README.md "dist/HerdLink.app/Contents/Resources/"
+          cp desktop/HerdLink.icns "dist/HerdLink.app/Contents/Resources/HerdLink.icns"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "dist/HerdLink.app/Contents/Info.plist" | grep -Fx HerdLink.icns
+          sips -s format png "dist/HerdLink.app/Contents/Resources/HerdLink.icns" --out "$RUNNER_TEMP/herdlink-icon-native.png" >/dev/null
+          test -s "$RUNNER_TEMP/herdlink-icon-native.png"
           plutil -lint "dist/HerdLink.app/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :LSUIElement' "dist/HerdLink.app/Contents/Info.plist" | grep true
           codesign --force --sign - --timestamp=none "dist/HerdLink.app"
@@ -99,6 +103,10 @@ jobs:
           go build -trimpath -tags tray -ldflags="-s -w -X main.version=0.1.0-desktop-dev" -o "cross/HerdLink.app/Contents/MacOS/HerdLink" .
           cp desktop/Info.plist "cross/HerdLink.app/Contents/Info.plist"
           cp LICENSE README.md "cross/HerdLink.app/Contents/Resources/"
+          cp desktop/HerdLink.icns "cross/HerdLink.app/Contents/Resources/HerdLink.icns"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "cross/HerdLink.app/Contents/Info.plist" | grep -Fx HerdLink.icns
+          sips -s format png "cross/HerdLink.app/Contents/Resources/HerdLink.icns" --out "$RUNNER_TEMP/herdlink-icon-cross.png" >/dev/null
+          test -s "$RUNNER_TEMP/herdlink-icon-cross.png"
           test "$(lipo -archs cross/HerdLink.app/Contents/MacOS/HerdLink)" = arm64
           plutil -lint "cross/HerdLink.app/Contents/Info.plist"
           codesign --force --sign - --timestamp=none "cross/HerdLink.app"
