@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -46,6 +45,9 @@ type machineShareState struct {
 
 func (d diskState) machineShare() (machineShareState, error) {
 	var state machineShareState
+	if !machineSharingSupported() {
+		return state, nil
+	}
 	e := readPrivate(filepath.Join(d.path, "machine-sharing.json"), &state)
 	if os.IsNotExist(e) {
 		return machineShareState{}, nil
@@ -62,6 +64,9 @@ func (d diskState) setMachineShare(enabled bool, agent string) error {
 	return d.locked(func() error {
 		state := machineShareState{Enabled: enabled}
 		if enabled {
+			if !machineSharingSupported() {
+				return errors.New("saved-machine sharing is not yet supported on Windows")
+			}
 			epoch, e := randomHex(16)
 			if e != nil {
 				return e
@@ -82,17 +87,6 @@ func (d diskState) setMachineShare(enabled bool, agent string) error {
 		}
 		return writePrivate(filepath.Join(d.path, "machine-sharing.json"), state)
 	})
-}
-func validAgentSocket(path string) bool {
-	if path == "" || !filepath.IsAbs(path) || len(path) > 4096 {
-		return false
-	}
-	fi, e := os.Stat(path)
-	if e != nil || fi.Mode()&os.ModeSocket == 0 {
-		return false
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && st.Uid == uint32(os.Getuid())
 }
 
 type savedMachine struct {
@@ -209,23 +203,6 @@ func sameMachine(a, b savedMachine) bool {
 // Direct subprocesses are confined to the commands constructed by Host.
 // Kill our own process group, including any SSH proxy children, on context
 // cancellation. Never send a stop command to the remote Herdr daemon.
-func ownedCommand(ctx context.Context, bin string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return os.ErrProcessDone
-		}
-		e := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(e, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return e
-	}
-	cmd.WaitDelay = 2 * time.Second
-	return cmd
-}
-
 type cappedOutput struct {
 	buf      bytes.Buffer
 	max      int

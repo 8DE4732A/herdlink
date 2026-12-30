@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -29,6 +30,37 @@ type locations struct {
 	svc                          string
 }
 
+func platformRoot(home string, state bool) string {
+	if state {
+		if v := os.Getenv("XDG_STATE_HOME"); v != "" {
+			return v
+		}
+	} else {
+		if v := os.Getenv("XDG_CONFIG_HOME"); v != "" {
+			return v
+		}
+	}
+	if runtime.GOOS == "windows" {
+		k := "APPDATA"
+		if state {
+			k = "LOCALAPPDATA"
+		}
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		if state {
+			return filepath.Join(home, "AppData", "Local")
+		}
+		return filepath.Join(home, "AppData", "Roaming")
+	}
+	if state {
+		return filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(home, ".config")
+}
+func herdrRoot(home string, state bool) string {
+	return filepath.Join(platformRoot(home, state), "herdr")
+}
 func paths() (locations, error) {
 	home, e := os.UserHomeDir()
 	if e != nil {
@@ -36,7 +68,7 @@ func paths() (locations, error) {
 	}
 	socket := os.Getenv("HERDR_SOCKET_PATH")
 	if socket == "" {
-		socket = filepath.Join(home, ".config", "herdr", "herdr.sock")
+		socket = filepath.Join(herdrRoot(home, false), "herdr.sock")
 	}
 	if !filepath.IsAbs(socket) {
 		return locations{}, errors.New("HERDR_SOCKET_PATH must be absolute")
@@ -57,11 +89,19 @@ func paths() (locations, error) {
 	}
 	cfgRoot := os.Getenv("HERDR_PLUGIN_CONFIG_DIR")
 	if cfgRoot == "" {
-		cfgRoot = filepath.Join(home, ".config", "herdlink")
+		if runtime.GOOS == "windows" {
+			cfgRoot = filepath.Join(platformRoot(home, false), "herdlink")
+		} else {
+			cfgRoot = filepath.Join(home, ".config", "herdlink")
+		}
 	}
 	stateRoot := os.Getenv("HERDR_PLUGIN_STATE_DIR")
 	if stateRoot == "" {
-		stateRoot = filepath.Join(home, ".local", "state", "herdlink")
+		if runtime.GOOS == "windows" {
+			stateRoot = filepath.Join(platformRoot(home, true), "herdlink")
+		} else {
+			stateRoot = filepath.Join(home, ".local", "state", "herdlink")
+		}
 	}
 	hash := sha256.Sum256([]byte(socket))
 	id := hex.EncodeToString(hash[:8])
@@ -76,7 +116,7 @@ func readSecret(filename string) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 || fi.Size() > 512 {
+	if !fi.Mode().IsRegular() || !privateFile(filename, fi) || fi.Size() > 512 {
 		return "", errors.New("token file must be a private regular file (chmod 600)")
 	}
 	b, e := os.ReadFile(filename)
@@ -160,6 +200,9 @@ func configure(l locations, args []string) error {
 	if strings.HasPrefix(c.RelayURL, "ws://") {
 		fmt.Println("Warning: direct WS exposes routing metadata and allows active network interference; Noise still protects terminal contents. Use a genuinely random relay token.")
 	}
+	if old.DesktopManaged {
+		return errors.New("use HerdLink tray to configure this desktop-managed identity")
+	}
 	if e = writePrivate(l.config, c); e != nil {
 		return e
 	}
@@ -168,9 +211,14 @@ func configure(l locations, args []string) error {
 }
 func cli(ctx context.Context, args []string) error {
 	if len(args) == 0 {
+		if trayAvailable {
+			return runTray(ctx)
+		}
 		return errors.New("usage: herdlink relay|host|configure|ensure|start|stop|status|pair|devices|revoke|machines|version")
 	}
 	switch args[0] {
+	case "tray":
+		return runTray(ctx)
 	case "version", "--version", "-version":
 		fmt.Println(version)
 		return nil
@@ -214,6 +262,9 @@ func cli(ctx context.Context, args []string) error {
 		if e := validateConfig(c); e != nil {
 			return e
 		}
+		if c.DesktopManaged {
+			return errors.New("use HerdLink tray for desktop-managed configuration")
+		}
 		if !c.Enabled {
 			return nil
 		}
@@ -241,6 +292,9 @@ func cli(ctx context.Context, args []string) error {
 	}
 	switch args[0] {
 	case "ensure":
+		if c.DesktopManaged {
+			return nil
+		}
 		if os.Getenv("HERDR_PLUGIN_ID") == "herdlink" && !c.PluginManaged {
 			c.PluginManaged = true
 			if e = writePrivate(l.config, c); e != nil {
@@ -252,6 +306,9 @@ func cli(ctx context.Context, args []string) error {
 		}
 		return launchService(l, c, false)
 	case "start":
+		if c.DesktopManaged {
+			return errors.New("use HerdLink tray to start remote access")
+		}
 		c.Enabled = true
 		if e = writePrivate(l.config, c); e != nil {
 			return e
@@ -351,6 +408,9 @@ func main() {
 	if e := cli(ctx, os.Args[1:]); e != nil {
 		if !errors.Is(e, flag.ErrHelp) {
 			fmt.Fprintln(os.Stderr, "herdlink:", e)
+			if trayAvailable && (len(os.Args) == 1 || os.Args[1] == "tray") {
+				trayStartupError(e.Error())
+			}
 			os.Exit(1)
 		}
 	}

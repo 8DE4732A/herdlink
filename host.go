@@ -13,16 +13,22 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type host struct {
-	cfg       config
-	state     diskState
-	key       noise.DHKey
-	api       herdrAPI
-	fed       *federation
-	testTrace func(string)
+	cfg         config
+	state       diskState
+	key         noise.DHKey
+	api         herdrAPI
+	fed         *federation
+	testTrace   func(string)
+	online      atomic.Bool
+	failed      atomic.Bool
+	peers       atomic.Int32
+	viewers     atomic.Int32
+	controllers atomic.Int32
 }
 
 func newHost(c config, d diskState) (*host, error) {
@@ -34,14 +40,22 @@ func newHost(c config, d diskState) (*host, error) {
 	h.fed = newFederation(h)
 	return h, nil
 }
-func (h *host) dial(path, cid string) (*websocket.Conn, error) {
+func (h *host) dial(ctx context.Context, path, cid string) (*websocket.Conn, error) {
 	p := url.Values{"host_id": []string{idFor(h.key.Public)}}
 	if cid != "" {
 		p.Set("connection_id", cid)
 	}
-	return dialWS(h.cfg.RelayURL, path, h.cfg.RelayToken, p)
+	return dialWSContext(ctx, h.cfg.RelayURL, path, h.cfg.RelayToken, p)
 }
 func (h *host) run(ctx context.Context) error {
+	unlock, e := h.state.bridgeLock()
+	if e != nil {
+		return errors.New("another HerdLink bridge is running")
+	}
+	defer unlock()
+	return h.runLocked(ctx)
+}
+func (h *host) runLocked(ctx context.Context) error {
 	h.markRelay(false)
 	delay := time.Second
 	for ctx.Err() == nil {
@@ -51,7 +65,7 @@ func (h *host) run(ctx context.Context) error {
 			return nil
 		}
 		// Never emit URL, token, peer frames or terminal content to logs.
-		_ = err
+		h.failed.Store(err != nil)
 		if time.Since(start) > time.Minute {
 			delay = time.Second
 		}
@@ -73,11 +87,12 @@ func (h *host) serveControl(ctx context.Context) error {
 	if h.cfg.PluginManaged && !h.api.pluginEnabled(ctx) {
 		return errors.New("plugin disabled or Herdr unavailable")
 	}
-	c, e := h.dial("/v1/host", "")
+	c, e := h.dial(ctx, "/v1/host", "")
 	if e != nil {
 		return e
 	}
 	defer c.Close()
+	h.failed.Store(false)
 	h.markRelay(true)
 	defer h.markRelay(false)
 	local, cancel := context.WithCancel(ctx)
@@ -131,7 +146,7 @@ func (h *host) trace(stage string) {
 }
 func (h *host) servePeer(ctx context.Context, cid string) {
 	h.trace("peer requested")
-	c, e := h.dial("/v1/data", cid)
+	c, e := h.dial(ctx, "/v1/data", cid)
 	if e != nil {
 		h.trace("data dial failed")
 		return
@@ -162,6 +177,8 @@ func (h *host) servePeer(ctx context.Context, cid string) {
 		return
 	}
 	h.trace("device authorized")
+	h.peers.Add(1)
+	defer h.peers.Add(-1)
 	if s.Write(map[string]string{"type": "auth.ok"}) != nil {
 		return
 	}
@@ -183,7 +200,7 @@ func (h *host) servePeer(ctx context.Context, cid string) {
 		}
 	}()
 	p := peer{h: h, s: s, ctx: local, streams: make(map[string]*terminalStream)}
-	defer p.closeStreams()
+	defer func() { cancel(); c.Close(); p.closeStreams(); p.wg.Wait() }()
 	go p.watchRemoteStreams()
 	// Invalidation is bounded and debounced; snapshot is authoritative, not event replay.
 	invalid := make(chan struct{}, 1)
@@ -272,6 +289,7 @@ type peer struct {
 	ctx     context.Context
 	mu      sync.Mutex
 	streams map[string]*terminalStream
+	wg      sync.WaitGroup
 }
 type terminalStream struct {
 	cmd        *exec.Cmd
@@ -522,7 +540,7 @@ func (p *peer) handle(r rpcRequest) (any, func(), error) {
 			p.streams[id] = t
 			p.mu.Unlock()
 			// Caller sends RPC response before starting output delivery.
-			return map[string]string{"stream_id": id}, func() { go p.stream(t) }, nil
+			return map[string]string{"stream_id": id}, func() { p.wg.Add(1); go func() { defer p.wg.Done(); p.stream(t) }() }, nil
 		}
 	case "terminal.input", "terminal.resize", "terminal.close":
 		var q streamParams
@@ -568,6 +586,13 @@ func (p *peer) handle(r rpcRequest) (any, func(), error) {
 	return nil, nil, errors.New("unsupported request")
 }
 func (p *peer) stream(t *terminalStream) {
+	if t.mode == "control" {
+		p.h.controllers.Add(1)
+		defer p.h.controllers.Add(-1)
+	} else {
+		p.h.viewers.Add(1)
+		defer p.h.viewers.Add(-1)
+	}
 	first := make(chan struct{})
 	var once sync.Once
 	signal := func() { once.Do(func() { close(first) }) }
@@ -654,5 +679,6 @@ type relayStatus struct {
 }
 
 func (h *host) markRelay(online bool) {
+	h.online.Store(online)
 	_ = writePrivate(filepath.Join(h.state.path, "relay-status.json"), relayStatus{Online: online, ChangedAt: time.Now().UTC()})
 }

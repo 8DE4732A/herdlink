@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -234,6 +235,9 @@ func awaitType(t *testing.T, s *secureConn, kind string) map[string]any {
 	}
 }
 func TestSecureRelayAndHerdrRPC(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake terminal; actual native Windows terminal tested by TestRealDesktopHerdr")
+	}
 	h, r, base := startFixture(t)
 	phone := keyFor(t)
 	// Admission token cannot be omitted or guessed.

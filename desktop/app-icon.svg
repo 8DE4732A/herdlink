@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>HerdLink app icon</title>
+  <desc>Two connected links on a dark teal rounded square.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#285B5B"/>
+      <stop offset=".53" stop-color="#123438"/>
+      <stop offset="1" stop-color="#0A2025"/>
+    </linearGradient>
+    <linearGradient id="link" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#BBF5DF"/>
+      <stop offset="1" stop-color="#6ED1B5"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F3FFFA"/>
+      <stop offset="1" stop-color="#C8F2E7"/>
+    </linearGradient>
+  </defs>
+  <rect x="88" y="104" width="848" height="848" rx="194" fill="#071A1E" opacity=".22"/>
+  <rect x="88" y="88" width="848" height="848" rx="194" fill="url(#background)"/>
+  <rect x="92" y="92" width="840" height="840" rx="190" fill="none" stroke="#7ACAB9" stroke-opacity=".35" stroke-width="8"/>
+  <g transform="rotate(-36 512 512)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(0 10)" opacity=".27" stroke="#00151B" stroke-width="76">
+      <path d="M445 397H365a115 115 0 0 0 0 230h80"/>
+      <path d="M579 397h80a115 115 0 0 1 0 230h-80"/>
+      <path d="M414 512h196"/>
+    </g>
+    <path d="M445 397H365a115 115 0 0 0 0 230h80" stroke="url(#link)" stroke-width="76"/>
+    <path d="M579 397h80a115 115 0 0 1 0 230h-80" stroke="url(#accent)" stroke-width="76"/>
+    <path d="M414 512h196" stroke="#B1EBD9" stroke-width="68"/>
+  </g>
+</svg>

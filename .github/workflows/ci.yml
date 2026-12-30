@@ -4,6 +4,11 @@ on:
   push:
     branches: [main, 'feature/**']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: 0.1.0-dev
 permissions:
   contents: read
 jobs:
@@ -11,10 +16,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.2'
           cache: true
+      - run: bash tests/release-ref-test.sh
       - run: go vet ./...
       - run: go test -race ./...
       - name: Check pinned real Herdr
@@ -39,6 +47,8 @@ jobs:
         arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.2'
@@ -47,9 +57,10 @@ jobs:
           GOOS: ${{ matrix.os }}
           GOARCH: ${{ matrix.arch }}
           CGO_ENABLED: '0'
+          VERSION: ${{ inputs.version || '0.1.0-dev' }}
         run: |
           mkdir -p dist
-          go build -trimpath -ldflags="-s -w -X main.version=0.1.0-dev" -o dist/herdlink .
+          go build -trimpath -ldflags="-s -w -X main.version=$VERSION" -o dist/herdlink .
           cp LICENSE README.md PROTOCOL.md herdr-plugin.toml dist/
           (cd dist && sha256sum herdlink > SHA256SUMS)
           tar -C dist -czf "herdlink-$GOOS-$GOARCH.tar.gz" .

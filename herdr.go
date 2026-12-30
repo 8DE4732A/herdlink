@@ -41,8 +41,7 @@ func (h herdrAPI) connect(ctx context.Context) (net.Conn, error) {
 	if h.dial != nil {
 		return h.dial(ctx)
 	}
-	d := net.Dialer{Timeout: 3 * time.Second}
-	return d.DialContext(ctx, "unix", h.socket)
+	return connectHerdr(ctx, h.socket)
 }
 func requestLocal(c net.Conn, id, method string, params any) error {
 	return json.NewEncoder(c).Encode(map[string]any{"id": id, "method": method, "params": params})
@@ -199,7 +198,7 @@ func (h herdrAPI) terminal(ctx context.Context, terminalID, mode string, cols, r
 	if mode == "control" {
 		args = append(args, "--takeover")
 	}
-	cmd := exec.CommandContext(ctx, h.bin, args...)
+	cmd := ownedCommand(ctx, h.bin, args...)
 	cmd.Env = append(os.Environ(), "HERDR_SOCKET_PATH="+h.socket)
 	stdout, e := cmd.StdoutPipe()
 	if e != nil {

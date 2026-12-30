@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -63,6 +64,9 @@ func endpoint(base string, path string, values url.Values) string {
 	return u.String()
 }
 func dialWS(base, path, token string, values url.Values) (*websocket.Conn, error) {
+	return dialWSContext(context.Background(), base, path, token, values)
+}
+func dialWSContext(ctx context.Context, base, path, token string, values url.Values) (*websocket.Conn, error) {
 	if _, e := validateRelayURL(base); e != nil {
 		return nil, e
 	}
@@ -77,13 +81,22 @@ func dialWS(base, path, token string, values url.Values) (*websocket.Conn, error
 	d.HandshakeTimeout = handshakeTimeout
 	// Gorilla Dial returns an error on non-101 responses; never redirect or
 	// downgrade to ws. Default WSS cert verification remains enabled.
-	c, res, e := d.Dial(endpoint(base, path, values), nil)
+	c, res, e := d.DialContext(ctx, endpoint(base, path, values), nil)
 	if e != nil {
 		if res != nil {
 			res.Body.Close()
 		}
 		return nil, e
 	}
+	watch := make(chan struct{})
+	defer close(watch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			c.Close()
+		case <-watch:
+		}
+	}()
 	if e = relayAuthClient(c, []byte(token), r); e != nil {
 		c.Close()
 		return nil, errAdmission
