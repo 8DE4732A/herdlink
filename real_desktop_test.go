@@ -107,16 +107,17 @@ func TestRealDesktopHerdr(t *testing.T) {
 	// A native ConPTY may emit an initial frame before the shell/prompt
 	// exists. Poll the actual terminal state, rather than treating an empty
 	// frame as ready or sleeping for an arbitrary number of milliseconds.
+	// Herdr v0.9.5 may report revision=0 for a rendered PS prompt, so
+	// actual text (and the Windows shell prompt) is the readiness signal.
 	until = time.Now().Add(25 * time.Second)
 	for {
 		raw, e = api.call(ctx, "pane.read", map[string]any{"pane_id": pane.PaneID, "source": "recent", "lines": 25, "format": "text", "strip_ansi": true})
 		var state struct {
 			Read struct {
-				Text     string `json:"text"`
-				Revision uint64 `json:"revision"`
+				Text string `json:"text"`
 			} `json:"read"`
 		}
-		if e == nil && json.Unmarshal(raw, &state) == nil && state.Read.Revision > 0 && strings.TrimSpace(state.Read.Text) != "" {
+		if e == nil && json.Unmarshal(raw, &state) == nil && strings.TrimSpace(state.Read.Text) != "" {
 			if runtime.GOOS != "windows" || (strings.Contains(state.Read.Text, "PS ") && strings.Contains(state.Read.Text, ">")) {
 				break
 			}

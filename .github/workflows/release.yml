@@ -18,7 +18,7 @@ permissions:
   contents: read
 concurrency:
   group: herdlink-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref == 'refs/heads/feature/desktop-tray' }}
 jobs:
   prepare:
     if: github.repository == '8DE4732A/herdlink'
