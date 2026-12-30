@@ -21,6 +21,7 @@ type host struct {
 	state     diskState
 	key       noise.DHKey
 	api       herdrAPI
+	fed       *federation
 	testTrace func(string)
 }
 
@@ -29,7 +30,9 @@ func newHost(c config, d diskState) (*host, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &host{cfg: c, state: d, key: k, api: herdrAPI{socket: c.Socket, bin: c.HerdrBin}}, nil
+	h := &host{cfg: c, state: d, key: k, api: herdrAPI{socket: c.Socket, bin: c.HerdrBin}}
+	h.fed = newFederation(h)
+	return h, nil
 }
 func (h *host) dial(path, cid string) (*websocket.Conn, error) {
 	p := url.Values{"host_id": []string{idFor(h.key.Public)}}
@@ -181,6 +184,7 @@ func (h *host) servePeer(ctx context.Context, cid string) {
 	}()
 	p := peer{h: h, s: s, ctx: local, streams: make(map[string]*terminalStream)}
 	defer p.closeStreams()
+	go p.watchRemoteStreams()
 	// Invalidation is bounded and debounced; snapshot is authoritative, not event replay.
 	invalid := make(chan struct{}, 1)
 	notify := func() {
@@ -270,14 +274,18 @@ type peer struct {
 	streams map[string]*terminalStream
 }
 type terminalStream struct {
-	cmd    *exec.Cmd
-	output io.ReadCloser
-	input  io.WriteCloser
-	cancel context.CancelFunc
-	mode   string
-	id     string
-	once   sync.Once
-	mu     sync.Mutex
+	cmd        *exec.Cmd
+	output     io.ReadCloser
+	input      io.WriteCloser
+	cancel     context.CancelFunc
+	mode       string
+	id         string
+	remote     *savedMachine
+	terminalID string
+	reasonMu   sync.Mutex
+	endReason  string
+	once       sync.Once
+	mu         sync.Mutex
 }
 
 func (t *terminalStream) stop() {
@@ -288,6 +296,44 @@ func (t *terminalStream) stop() {
 		}
 		t.output.Close()
 	})
+}
+func (t *terminalStream) stopWithReason(reason string) {
+	t.reasonMu.Lock()
+	if t.endReason == "" {
+		t.endReason = reason
+	}
+	t.reasonMu.Unlock()
+	t.stop()
+}
+func (t *terminalStream) reason() string {
+	t.reasonMu.Lock()
+	defer t.reasonMu.Unlock()
+	return t.endReason
+}
+func (p *peer) watchRemoteStreams() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+			p.mu.Lock()
+			var active []*terminalStream
+			for _, t := range p.streams {
+				if t.remote != nil {
+					active = append(active, t)
+				}
+			}
+			p.mu.Unlock()
+			for _, t := range active {
+				if !p.h.fed.current(p.ctx, *t.remote) {
+					t.stopWithReason("remote machine no longer shared")
+					p.deleteStream(t.id)
+				}
+			}
+		}
+	}
 }
 func (p *peer) closeStreams() {
 	p.mu.Lock()
@@ -321,13 +367,14 @@ func (t *terminalStream) write(v any) error {
 }
 
 type paneParams struct {
-	PaneID     string `json:"pane_id"`
-	TerminalID string `json:"terminal_id"`
-	Source     string `json:"source"`
-	Lines      int    `json:"lines"`
-	Mode       string `json:"mode"`
-	Cols       int    `json:"cols"`
-	Rows       int    `json:"rows"`
+	MachineID  json.RawMessage `json:"machine_id"`
+	PaneID     string          `json:"pane_id"`
+	TerminalID string          `json:"terminal_id"`
+	Source     string          `json:"source"`
+	Lines      int             `json:"lines"`
+	Mode       string          `json:"mode"`
+	Cols       int             `json:"cols"`
+	Rows       int             `json:"rows"`
 }
 type streamParams struct {
 	StreamID string `json:"stream_id"`
@@ -348,8 +395,30 @@ func (p *peer) handle(r rpcRequest) (any, func(), error) {
 	}
 	api := p.h.api
 	switch r.Method {
+	case "machines.list":
+		return p.h.fed.list(p.ctx), nil, nil
 	case "snapshot":
-		v, e := api.snapshot(p.ctx)
+		var q struct {
+			MachineID json.RawMessage `json:"machine_id"`
+		}
+		if json.Unmarshal(r.Params, &q) != nil {
+			return nil, nil, errors.New("invalid params")
+		}
+		id, e := machineID(q.MachineID)
+		if e != nil {
+			return nil, nil, e
+		}
+		if id == "local" {
+			v, e := api.snapshot(p.ctx)
+			return v, nil, e
+		}
+		work, stop := context.WithTimeout(p.ctx, 25*time.Second)
+		defer stop()
+		profile, e := p.h.fed.resolve(work, id)
+		if e != nil {
+			return nil, nil, e
+		}
+		v, e := p.h.fed.snapshot(work, profile)
 		return v, nil, e
 	case "pane.read", "terminal.open":
 		var q paneParams
@@ -358,7 +427,28 @@ func (p *peer) handle(r rpcRequest) (any, func(), error) {
 		}
 		pane := q.PaneID
 
-		actual, e := api.resolve(p.ctx, pane, false)
+		selected, e := machineID(q.MachineID)
+		if e != nil {
+			return nil, nil, e
+		}
+		var remote *savedMachine
+		work := p.ctx
+		var stop context.CancelFunc
+		if selected != "local" {
+			work, stop = context.WithTimeout(p.ctx, 25*time.Second)
+			defer stop()
+		}
+		var actual paneInfo
+		if selected == "local" {
+			actual, e = api.resolve(p.ctx, pane, false)
+		} else {
+			m, err := p.h.fed.resolve(work, selected)
+			if err != nil {
+				return nil, nil, err
+			}
+			remote = &m
+			actual, e = p.h.fed.resolvePane(work, m, pane)
+		}
 		if e != nil {
 			return nil, nil, e
 		}
@@ -378,6 +468,10 @@ func (p *peer) handle(r rpcRequest) (any, func(), error) {
 			}
 			if q.Lines < 1 || q.Lines > 200 {
 				return nil, nil, errors.New("lines must be 1-200")
+			}
+			if remote != nil {
+				v, e := p.h.fed.read(work, *remote, pane, q.Source, q.Lines)
+				return v, nil, e
 			}
 			v, e := api.call(p.ctx, "pane.read", map[string]any{"pane_id": pane, "source": q.Source, "lines": q.Lines, "format": "text", "strip_ansi": true})
 			return v, nil, e
@@ -411,12 +505,19 @@ func (p *peer) handle(r rpcRequest) (any, func(), error) {
 				return nil, nil, e
 			}
 			ctx, cancel := context.WithCancel(p.ctx)
-			cmd, out, in, e := api.terminal(ctx, actual.TerminalID, q.Mode, q.Cols, q.Rows)
+			var cmd *exec.Cmd
+			var out io.ReadCloser
+			var in io.WriteCloser
+			if remote != nil {
+				cmd, out, in, e = p.h.fed.terminal(ctx, *remote, actual.TerminalID, q.Mode, q.Cols, q.Rows)
+			} else {
+				cmd, out, in, e = api.terminal(ctx, actual.TerminalID, q.Mode, q.Cols, q.Rows)
+			}
 			if e != nil {
 				cancel()
 				return nil, nil, e
 			}
-			t := &terminalStream{cmd: cmd, output: out, input: in, cancel: cancel, mode: q.Mode, id: id}
+			t := &terminalStream{cmd: cmd, output: out, input: in, cancel: cancel, mode: q.Mode, id: id, remote: remote, terminalID: actual.TerminalID}
 			p.mu.Lock()
 			p.streams[id] = t
 			p.mu.Unlock()
@@ -431,6 +532,11 @@ func (p *peer) handle(r rpcRequest) (any, func(), error) {
 		t, e := p.getStream(q.StreamID)
 		if e != nil {
 			return nil, nil, e
+		}
+		if r.Method != "terminal.close" && t.remote != nil && !p.h.fed.current(p.ctx, *t.remote) {
+			t.stopWithReason("remote machine no longer shared")
+			p.deleteStream(t.id)
+			return nil, nil, errRemoteUnavailable
 		}
 		switch r.Method {
 		case "terminal.close":
@@ -462,11 +568,37 @@ func (p *peer) handle(r rpcRequest) (any, func(), error) {
 	return nil, nil, errors.New("unsupported request")
 }
 func (p *peer) stream(t *terminalStream) {
+	first := make(chan struct{})
+	var once sync.Once
+	signal := func() { once.Do(func() { close(first) }) }
+	if t.remote != nil {
+		go func() {
+			timer := time.NewTimer(remoteFirstFrameTimeout)
+			defer timer.Stop()
+			select {
+			case <-first:
+			case <-p.ctx.Done():
+			case <-timer.C:
+				t.stopWithReason("remote terminal unavailable")
+			}
+		}()
+	}
+	defer signal()
 	defer func() {
 		t.stop()
-		_ = t.cmd.Wait()
+		waitErr := t.cmd.Wait()
 		p.deleteStream(t.id)
-		_ = p.s.Write(map[string]string{"type": "terminal.closed", "stream_id": t.id})
+		event := map[string]string{"type": "terminal.closed", "stream_id": t.id}
+		if reason := t.reason(); reason != "" {
+			event["reason"] = reason
+		} else if t.remote != nil && waitErr != nil {
+			select {
+			case <-first:
+			default:
+				event["reason"] = "remote terminal unavailable"
+			}
+		}
+		_ = p.s.Write(event)
 	}()
 	s := scannerFor(t.output)
 	for s.Scan() {
@@ -484,6 +616,7 @@ func (p *peer) stream(t *terminalStream) {
 		if f.Type != "terminal.frame" {
 			continue
 		}
+		signal()
 		b, e := base64.StdEncoding.DecodeString(f.Bytes)
 		if e != nil {
 			return

@@ -168,7 +168,7 @@ func configure(l locations, args []string) error {
 }
 func cli(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: herdlink relay|host|configure|ensure|start|stop|status|pair|devices|revoke|version")
+		return errors.New("usage: herdlink relay|host|configure|ensure|start|stop|status|pair|devices|revoke|machines|version")
 	}
 	switch args[0] {
 	case "version", "--version", "-version":
@@ -271,6 +271,32 @@ func cli(ctx context.Context, args []string) error {
 			fmt.Printf("Last relay state: connected=%v (%s)\n", status.Online, status.ChangedAt.Format("2006-01-02 15:04:05Z"))
 		}
 		return serviceStatus(l)
+	case "machines":
+		if len(args) != 2 {
+			return errors.New("usage: herdlink machines enable|disable|status")
+		}
+		d := diskState{l.state}
+		switch args[1] {
+		case "enable":
+			if e = d.setMachineShare(true, os.Getenv("SSH_AUTH_SOCK")); e != nil {
+				return e
+			}
+			fmt.Println("Remote Herdr machines shared with paired devices (existing SSH profiles only)")
+		case "disable":
+			if e = d.setMachineShare(false, ""); e != nil {
+				return e
+			}
+			fmt.Println("Remote Herdr machine sharing disabled")
+		case "status":
+			share, e := d.machineShare()
+			if e != nil {
+				return e
+			}
+			fmt.Printf("Remote machine sharing: %v\n", share.Enabled)
+		default:
+			return errors.New("usage: herdlink machines enable|disable|status")
+		}
+		return nil
 	case "devices":
 		return diskState{l.state}.list()
 	case "revoke":

@@ -50,6 +50,12 @@ func TestInteropServer(t *testing.T) {
 		t.Fatal(e)
 	}
 	h.api, _ = fakeAPI(t)
+	if os.Getenv("HERDLINK_INTEROP_FEDERATION") == "1" {
+		createFakeFederation(t, h)
+		if e = h.state.setMachineShare(true, ""); e != nil {
+			t.Fatal(e)
+		}
+	}
 	h.testTrace = func(stage string) { t.Log(stage) }
 	ctx, cancel := context.WithCancel(context.Background())
 	finished := make(chan struct{})

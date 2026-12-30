@@ -41,3 +41,19 @@ placement = "popup"
 width = "100%"
 height = "100%"
 command = ["./herdlink", "pair"]
+
+
+[[actions]]
+id = "share-machines"
+title = "Share saved remote Herdr machines with paired devices"
+command = ["./herdlink", "machines", "enable"]
+
+[[actions]]
+id = "unshare-machines"
+title = "Stop sharing remote Herdr machines"
+command = ["./herdlink", "machines", "disable"]
+
+[[actions]]
+id = "machines-status"
+title = "Remote Herdr machine sharing status"
+command = ["./herdlink", "machines", "status"]

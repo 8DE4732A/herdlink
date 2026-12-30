@@ -1,6 +1,6 @@
 # HerdLink
 
-A lightweight Herdr plugin (macOS/Linux) for securely observing and controlling existing TUI sessions from [HerdLink Android](https://github.com/8DE4732A/herdlink-android). No SSH, desktop GUI replacement, database, remote execution wrapper, account service or agent runtime. Your Herdr daemon remains the source of truth.
+A lightweight Herdr plugin (macOS/Linux) for securely observing and controlling existing TUI sessions from [HerdLink Android](https://github.com/8DE4732A/herdlink-android). No SSH from the phone or VPS, desktop GUI replacement, database, remote execution wrapper, account service or agent runtime. Your Herdr daemon remains the source of truth.
 
 **Early MVP**: Go host and VPS relay, GPL-3.0 (see LICENSE). Use Herdr v0.9.5 or later with `terminal session observe/control`, Go 1.24+ for plugin builds. Verify your upstream Herdr supports these commands. Windows is not supported. Physical Android device / real internet tests should still be performed before relying on it.
 
@@ -75,6 +75,33 @@ Scan the displayed QR code in HerdLink Android, or copy its pairing link into th
 
 For a terminal-only setup outside a Herdr plugin popup, run the same binary with `HERDR_PLUGIN_CONFIG_DIR`, `HERDR_PLUGIN_STATE_DIR`, `HERDR_SOCKET_PATH` and `HERDR_BIN_PATH` matching the plugin context. Commands: `configure`, `pair --url-only`, `devices`, `revoke <public key>`. Config path from `herdr plugin config-dir herdlink`; device list prints public keys only. Revoke affects existing connections within about one second. Pairing QR contains credentials; do not capture screenshots or paste into shared chats. No credentials or terminal output sent to logs by the bridge.
 
+## 4. Optional: share the remote machines already saved in local Herdr
+
+Upgrade the Mac/Linux **Host plugin and Android app** to builds containing machine sharing. Stop the old plugin bridge first, update its installed feature-branch source/binary, then start the updated bridge; retain the existing state/config files and pairing. **No VPS relay update, new token, or additional device pairing is needed.**
+
+HerdLink defaults to local-only access. If your local Herdr already contains machines added via `herdr machine add`, opt in explicitly:
+
+```bash
+herdr plugin action invoke herdlink.share-machines
+herdr plugin action invoke herdlink.machines-status
+```
+
+The Android machine selector shows Local first, followed by enabled saved profiles. Saved profile labels are not a reachability guarantee; opening a remote machine fetches its current snapshot. A failed remote request remains a remote error and cannot fall back to Local.
+
+**Security:** enabling this shares terminal access to enabled saved machines with all currently paired devices; enable only if intended. To stop sharing:
+
+```bash
+herdr plugin action invoke herdlink.unshare-machines
+```
+
+Changing sharing does not restart Herdr or the bridge and does not disconnect local sessions. Disabling/re-enabling sharing renews its local generation and revokes previously opened remote streams. Disabled/removed/changed saved profiles invalidate live streams on the next registry check (normally ~1–2 seconds, plus bounded local registry read time); no automatic command replay. CLI equivalents within the same plugin context are `herdlink machines enable|disable|status`.
+
+The **Host** invokes existing OpenSSH profiles with strict saved host-key verification and no interactive prompts, PTY allocation, or port/agent/X11 forwarding. A fixed SSH command runs the existing remote Herdr binary in the saved named session; the remote shell must support POSIX `/bin/sh` and find Herdr in PATH or a standard install directory. Remote Herdr must already be installed and running. There is no SSH tunnel from Android or VPS, no remote installation, no restart and no arbitrary RPC forwarding. Native remote Windows shells are not supported by this POSIX federation implementation. Saved SSH aliases, user@host and ssh://user@host:port target forms are supported.
+
+Remote snapshots/history are bounded read operations; only the selected remote is queried. A live remote terminal uses one long-running SSH process bound to that saved machine and terminal, and disconnect releases the controller without stopping remote Herdr. If remote SSH access fails, verify the same saved alias works noninteractively from the Host and that the host key is already trusted. Interactive password/MFA prompts are intentionally refused. On enabling sharing, HerdLink can preserve an existing validated same-user `SSH_AUTH_SOCK` path (not credentials) and local `XDG_STATE_HOME`; renew the sharing action if your agent socket changes. If a launchd/systemd user service still cannot access your SSH agent, stop the bridge and use the foreground Host with its existing `--config` and `--state-dir` in the shell that has working SSH authentication. Do not start two Host processes for the same paired identity.
+
+The VPS sees no saved profile target, session, or SSH secret. Only public label/id/kind/enabled is returned by the application machine catalog; actual terminal data remains end-to-end Noise encrypted.
+
 ## Tests
 ```bash
 go vet ./...
@@ -82,9 +109,9 @@ go test -race ./...
 HERDLINK_REAL_HERDR=/absolute/path/to/herdr go test -v -run '^TestRealHerdr$'
 ```
 
-GitHub Actions runs race tests and a pinned Herdr v0.9.5 plugin startup/lifecycle + Unix socket/real PTY test and cross-builds linux/darwin amd64/arm64. See Actions artifacts (GitHub sign-in is required; builds expire according to repository retention). Download the matching platform artifact, unzip it, extract the included tar.gz, verify checksum and link the extracted plugin directory. Test fixtures cover mutual HMAC reference vectors, replay, wrong route/role/token, forged relay proof, malformed/ambiguous auth, pre-auth rate/pending limits, WSS certificate rejection and no redirects, pairing expiry and atomic consumption, revocation, forged host key, malformed encrypted frames, Noise authentication, relay reconnect and explicit terminal observation/control. No real cloud VPS or mobile device access is required for these tests.
+GitHub Actions runs race tests and pinned Herdr v0.9.5 plugin startup/lifecycle + Unix socket/real PTY tests, plus a real loopback OpenSSH saved-machine federation smoke on an isolated named Herdr session, and cross-builds linux/darwin amd64/arm64. See Actions artifacts (GitHub sign-in is required; builds expire according to repository retention). Download the matching platform artifact, unzip it, extract the included tar.gz, verify checksum and link the extracted plugin directory. Test fixtures cover mutual HMAC reference vectors, replay, wrong route/role/token, forged relay proof, malformed/ambiguous auth, pre-auth rate/pending limits, WSS certificate rejection and no redirects, pairing expiry and atomic consumption, revocation, forged host key, malformed encrypted frames, Noise authentication, relay reconnect and explicit terminal observation/control. No real cloud VPS or mobile device access is required for these tests.
 
-For cross-language testing, opt into the isolated loopback TLS fixture (or set `HERDLINK_INTEROP_WS=1` to use plain WS): set `HERDLINK_INTEROP_DIR` to a new private directory, then start `go test -v -run '^TestInteropServer$' -timeout=3m`. The fixture emits only local test credentials (and certificate for WSS) there and uses fake Herdr; run the Android repository's opt-in JVM interop test in the same network namespace. The Android test signals completion with a `done` file. Never reuse the fixture credentials for deployment.
+For cross-language testing, opt into the isolated loopback TLS fixture (or set `HERDLINK_INTEROP_WS=1` to use plain WS): set `HERDLINK_INTEROP_DIR` to a new private directory, then start `go test -v -run '^TestInteropServer$' -timeout=3m`. The fixture emits only local test credentials (and certificate for WSS) there and uses fake Herdr; run the Android repository's opt-in JVM interop test in the same network namespace. The Android test signals completion with a `done` file. For the two-machine mock federation fixture, also set `HERDLINK_INTEROP_FEDERATION=1`. Never reuse the fixture credentials for deployment.
 
 ## Security and limitations
 

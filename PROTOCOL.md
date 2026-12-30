@@ -58,6 +58,22 @@ First encrypted UTF-8 JSON:
 
 Host atomically consumes pairing token on first trusted-device enrollment, rejects expired or unpaired devices, and replies `{"type":"auth.ok"}` or `{"type":"error","code":"unauthorized","message":"..."}`; then closes unauthorized sockets. Known peers omit `pair_token`. Device revocation on host disallows new connections and closes existing connections within the monitoring interval (~1 second); in-flight admitted operations may complete.
 
+## Optional saved-machine federation (additive, relay protocol unchanged)
+
+The Host can explicitly opt in locally to expose enabled Herdr SSH profiles already saved on that machine. Default sharing is disabled, and existing paired devices/identity and local APIs remain unchanged. The relay sees only existing encrypted frames and does not need an upgrade.
+
+`machines.list` request (empty params) result:
+
+```json
+{"machines":[{"id":"local","label":"Local","kind":"local","enabled":true},{"id":"abababababababababababababababab","label":"workbox","kind":"remote","enabled":true}],"shared":true}
+```
+
+Local appears first unconditionally. If sharing is disabled return Local only and `shared:false`. If saved profiles cannot be loaded, return Local and an optional generic `warning` string; the catalog is not a live reachability check. Remote IDs must be exact saved 32-lowercase-hex profile identifiers. Only id/label/kind/enabled is exposed; no SSH target, saved session name, paths or credentials are returned by the machine catalog. Actual snapshot is still the Herdr snapshot of the selected machine.
+
+`snapshot`, `pane.read`, and `terminal.open` accept additive string parameter `machine_id`. Omitted or literal `local` retains local routing. Unknown, empty, malformed, disabled, removed or unshared remote selection fails with ordinary `request_failed` (no remote-to-local fallback). For older Hosts, `machines.list` returns `request_failed` / unsupported method; clients may use legacy local-only behavior. Remote reads use fixed Host-side SSH actions, named session and validated target/pane identifiers. Terminal open resolves its own machine's pane and terminal; control still requires its current `terminal_id`. All stream operations are bound server-side to the exact opened machine generation and terminal ID. `terminal.input`, `terminal.resize`, and `terminal.close` still use only `stream_id` and respective original payload. No route selection is accepted from those operations. A removed/disabled/changed machine or disabled/re-enabled sharing closes affected streams, leaving the remote Herdr daemon running. `terminal.closed` may carry a generic optional `reason`.
+
+Existing `snapshot.invalidated` events relate to the local Herdr daemon; remote selection clients refresh/poll only the actively selected remote snapshot. No background SSH probe for every profile. Remote requests time out and return generic errors; input is never replayed after disconnect.
+
 ## Application messages (all encrypted)
 
 Request: `{"type":"request","id":"unique string","method":"snapshot","params":{}}`
@@ -66,9 +82,10 @@ All requests explicit allowlist; no arbitrary RPC forwarding.
 
 | Method | Params | Result |
 |---|---|---|
-| snapshot | {} | raw Herdr session.snapshot result |
-| pane.read | pane_id, terminal_id (recommended), source (recent/visible/recent-unwrapped), lines (1–200) | raw Herdr pane.read result |
-| terminal.open | pane_id, terminal_id (required for control), mode observe/control, cols, rows | stream_id |
+| machines.list | {} | machines[], shared, optional warning |
+| snapshot | optional machine_id | raw Herdr session.snapshot result |
+| pane.read | optional machine_id, pane_id, terminal_id (recommended), source (recent/visible/recent-unwrapped), lines (1–200) | raw Herdr pane.read result |
+| terminal.open | optional machine_id, pane_id, terminal_id (required for control), mode observe/control, cols, rows | stream_id |
 | terminal.input | stream_id, data (standard base64, ≤4096 decoded bytes) | ok |
 | terminal.resize | stream_id, cols, rows | ok |
 | terminal.close | stream_id | ok |
