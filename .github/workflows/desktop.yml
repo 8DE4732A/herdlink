@@ -3,10 +3,18 @@ on:
   push:
     branches: ['feature/desktop-tray']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: 0.1.0-desktop-dev
+      release_cross_arm64:
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: desktop-${{ github.ref_name }}
+  group: desktop-${{ github.ref_name }}-${{ inputs.release_cross_arm64 || false }}
   cancel-in-progress: true
 jobs:
   browser-forms:
@@ -17,6 +25,8 @@ jobs:
         engine: [chromium, webkit]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.2'
@@ -35,18 +45,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-            herdr: aarch64
-            sha: fb77c2232a05a8035421382c894392f4174e4e38a18e48af3dd0290157c3a7e2
-          - runner: macos-15-intel
-            arch: amd64
-            herdr: x86_64
-            sha: 5fb0a908ec7f6745e3e245738b06bfad56c46391c391ab3c0955fbead01f1369
+        include: ${{ fromJSON(inputs.release_cross_arm64 && '[{"runner":"macos-15-intel","arch":"amd64","herdr":"x86_64","sha":"5fb0a908ec7f6745e3e245738b06bfad56c46391c391ab3c0955fbead01f1369"}]' || '[{"runner":"macos-15-intel","arch":"amd64","herdr":"x86_64","sha":"5fb0a908ec7f6745e3e245738b06bfad56c46391c391ab3c0955fbead01f1369"},{"runner":"macos-15","arch":"arm64","herdr":"aarch64","sha":"fb77c2232a05a8035421382c894392f4174e4e38a18e48af3dd0290157c3a7e2"}]') }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.2'
@@ -64,10 +68,15 @@ jobs:
           GOOS: darwin
           GOARCH: ${{ matrix.arch }}
           MACOSX_DEPLOYMENT_TARGET: '12.0'
+          VERSION: ${{ inputs.version || '0.1.0-desktop-dev' }}
         run: |
           mkdir -p "dist/HerdLink.app/Contents/MacOS" "dist/HerdLink.app/Contents/Resources"
-          go build -trimpath -tags tray -ldflags="-s -w -X main.version=0.1.0-desktop-dev" -o "dist/HerdLink.app/Contents/MacOS/HerdLink" .
+          go build -trimpath -tags tray -ldflags="-s -w -X main.version=$VERSION" -o "dist/HerdLink.app/Contents/MacOS/HerdLink" .
           cp desktop/Info.plist "dist/HerdLink.app/Contents/Info.plist"
+          if [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION#v}" "dist/HerdLink.app/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION#v}" "dist/HerdLink.app/Contents/Info.plist"
+          fi
           cp LICENSE README.md "dist/HerdLink.app/Contents/Resources/"
           cp desktop/HerdLink.icns "dist/HerdLink.app/Contents/Resources/HerdLink.icns"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "dist/HerdLink.app/Contents/Info.plist" | grep -Fx HerdLink.icns
@@ -78,7 +87,7 @@ jobs:
           codesign --force --sign - --timestamp=none "dist/HerdLink.app"
           codesign --verify --strict --verbose=2 "dist/HerdLink.app"
           file "dist/HerdLink.app/Contents/MacOS/HerdLink"
-          "dist/HerdLink.app/Contents/MacOS/HerdLink" version
+          test "$("dist/HerdLink.app/Contents/MacOS/HerdLink" version)" = "$VERSION"
           mkdir -p output
           ditto -c -k --sequesterRsrc --keepParent "dist/HerdLink.app" "output/HerdLink-macos-${{ matrix.arch }}.zip"
           (cd output && shasum -a 256 *.zip > SHA256SUMS)
@@ -97,11 +106,16 @@ jobs:
           GOOS: darwin
           GOARCH: arm64
           MACOSX_DEPLOYMENT_TARGET: '12.0'
+          VERSION: ${{ inputs.version || '0.1.0-desktop-dev' }}
         run: |
           mkdir -p "cross/HerdLink.app/Contents/MacOS" "cross/HerdLink.app/Contents/Resources" cross-output
           export CC="clang -arch arm64"
-          go build -trimpath -tags tray -ldflags="-s -w -X main.version=0.1.0-desktop-dev" -o "cross/HerdLink.app/Contents/MacOS/HerdLink" .
+          go build -trimpath -tags tray -ldflags="-s -w -X main.version=$VERSION" -o "cross/HerdLink.app/Contents/MacOS/HerdLink" .
           cp desktop/Info.plist "cross/HerdLink.app/Contents/Info.plist"
+          if [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION#v}" "cross/HerdLink.app/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION#v}" "cross/HerdLink.app/Contents/Info.plist"
+          fi
           cp LICENSE README.md "cross/HerdLink.app/Contents/Resources/"
           cp desktop/HerdLink.icns "cross/HerdLink.app/Contents/Resources/HerdLink.icns"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "cross/HerdLink.app/Contents/Info.plist" | grep -Fx HerdLink.icns
@@ -123,6 +137,8 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.2'
@@ -148,11 +164,15 @@ jobs:
           CGO_ENABLED: '0'
           GOOS: windows
           GOARCH: amd64
+          VERSION: ${{ inputs.version || '0.1.0-desktop-dev' }}
         run: |
           New-Item -ItemType Directory dist,output | Out-Null
-          go build -trimpath -tags tray -ldflags="-s -w -H=windowsgui -X main.version=0.1.0-desktop-dev" -o dist/HerdLink.exe .
+          go build -trimpath -tags tray -ldflags="-s -w -H=windowsgui -X main.version=$env:VERSION" -o dist/HerdLink.exe .
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Copy-Item LICENSE,README.md dist/
+          go build -trimpath -ldflags="-s -w -X main.version=$env:VERSION" -o dist/herdlink-cli.exe .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((& dist/herdlink-cli.exe version) -ne $env:VERSION) { throw 'Windows CLI version mismatch' }
+          Copy-Item LICENSE,README.md,PROTOCOL.md dist/
           $bytes = [IO.File]::ReadAllBytes((Resolve-Path dist/HerdLink.exe))
           $pe = [BitConverter]::ToInt32($bytes, 0x3c)
           if ([BitConverter]::ToUInt16($bytes, $pe+24+68) -ne 2) { throw 'Expected Windows GUI subsystem' }

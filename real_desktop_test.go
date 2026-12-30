@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -66,7 +67,21 @@ func TestRealDesktopHerdr(t *testing.T) {
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	if out, e := exec.CommandContext(ctx, bin, "workspace", "create", "--cwd", dir, "--label", "tray-fixture").CombinedOutput(); e != nil {
+	// Select the new, explicitly focused fixture pane. Snapshot ordering
+	// is not identity; unrelated startup/default panes may be blank.
+	prior, e := api.snapshot(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	before, e := snapshotData(prior)
+	if e != nil {
+		t.Fatal(e)
+	}
+	existing := map[string]bool{}
+	for _, p := range before.Panes {
+		existing[p.PaneID] = true
+	}
+	if out, e := exec.CommandContext(ctx, bin, "workspace", "create", "--cwd", dir, "--label", "tray-fixture", "--focus").CombinedOutput(); e != nil {
 		t.Fatalf("workspace create: %v %s", e, out)
 	}
 	raw, e := api.snapshot(ctx)
@@ -74,10 +89,44 @@ func TestRealDesktopHerdr(t *testing.T) {
 		t.Fatal(e)
 	}
 	snap, e := snapshotData(raw)
-	if e != nil || len(snap.Panes) == 0 {
-		t.Fatal("native workspace missing")
+	if e != nil {
+		t.Fatal(e)
 	}
-	pane := snap.Panes[len(snap.Panes)-1]
+	var pane paneInfo
+	for _, candidate := range snap.Panes {
+		if !existing[candidate.PaneID] {
+			if pane.PaneID != "" {
+				t.Fatal("ambiguous newly created fixture pane")
+			}
+			pane = candidate
+		}
+	}
+	if pane.PaneID == "" || pane.TerminalID == "" {
+		t.Fatal("native fixture pane missing")
+	}
+	// A native ConPTY may emit an initial frame before the shell/prompt
+	// exists. Poll the actual terminal state, rather than treating an empty
+	// frame as ready or sleeping for an arbitrary number of milliseconds.
+	until = time.Now().Add(25 * time.Second)
+	for {
+		raw, e = api.call(ctx, "pane.read", map[string]any{"pane_id": pane.PaneID, "source": "recent", "lines": 25, "format": "text", "strip_ansi": true})
+		var state struct {
+			Read struct {
+				Text     string `json:"text"`
+				Revision uint64 `json:"revision"`
+			} `json:"read"`
+		}
+		if e == nil && json.Unmarshal(raw, &state) == nil && state.Read.Revision > 0 && strings.TrimSpace(state.Read.Text) != "" {
+			if runtime.GOOS != "windows" || (strings.Contains(state.Read.Text, "PS ") && strings.Contains(state.Read.Text, ">")) {
+				break
+			}
+		}
+		if time.Now().After(until) {
+			t.Fatalf("native fixture shell never reached ready prompt: %v %s", e, raw)
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
 	r := newRelay(testToken)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
@@ -122,7 +171,11 @@ func TestRealDesktopHerdr(t *testing.T) {
 	if reply = request(t, s, "readonly", "terminal.input", map[string]string{"stream_id": id, "data": "YQ=="}); reply["error"] == nil {
 		t.Fatal("native observer accepted input")
 	}
-	_ = request(t, s, "close", "terminal.close", map[string]string{"stream_id": id})
+	reply = request(t, s, "close", "terminal.close", map[string]string{"stream_id": id})
+	if reply["error"] != nil {
+		t.Fatal(reply)
+	}
+	awaitState(t, d, func(v desktopStatus) bool { return v.Viewers == 0 })
 	q["mode"] = "control"
 	reply = request(t, s, "control", "terminal.open", q)
 	if reply["error"] != nil {

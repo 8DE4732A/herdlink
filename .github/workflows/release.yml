@@ -1,0 +1,164 @@
+name: HerdLink Release
+on:
+  push:
+    tags: ['v*']
+    # First release only: marker merged to main. Feature-branch pushes are
+    # dry-run previews of these exact release packaging steps, never publish.
+    branches: ['main', 'feature/desktop-tray']
+    paths:
+      - '.github/first-release-v0.1.0'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/desktop.yml'
+      - 'scripts/release-ref.sh'
+      - 'scripts/package-release.sh'
+      - 'tests/release-ref-test.sh'
+      - 'real_desktop_test.go'
+permissions:
+  contents: read
+concurrency:
+  group: herdlink-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == '8DE4732A/herdlink'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.ref.outputs.tag }}
+      commit: ${{ steps.ref.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release-ref fixture
+        run: bash tests/release-ref-test.sh
+      - id: ref
+        name: Validate ref, stable version and exact checkout
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          [[ "$commit" == "$(git rev-parse "$GITHUB_SHA^{commit}")" ]] || exit 1
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            # A later change to packaging scripts must not release v0.1.0
+            # again. Only introduction of the marker to main authorizes it.
+            [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]]
+            git cat-file -e "$BEFORE^{commit}"
+            if git cat-file -e "$BEFORE:.github/first-release-v0.1.0" 2>/dev/null; then
+              echo "First-release marker already existed before this push; no publication."
+              exit 0
+            fi
+          fi
+          tag="$(bash scripts/release-ref.sh "$GITHUB_REF" "$commit")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+  core:
+    if: needs.prepare.outputs.tag != ''
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.prepare.outputs.tag }}
+  desktop:
+    if: needs.prepare.outputs.tag != ''
+    needs: prepare
+    uses: ./.github/workflows/desktop.yml
+    with:
+      version: ${{ needs.prepare.outputs.tag }}
+      # Build both signed Mac architectures on one native Intel Apple SDK
+      # runner so scarce dedicated ARM allocation cannot block a release.
+      # Ordinary desktop CI also tests Apple Silicon natively.
+      release_cross_arm64: true
+  assemble:
+    needs: [prepare, core, desktop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Recheck and stage all seven release archives
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || exit 1
+          bash scripts/package-release.sh "$RELEASE_TAG" artifacts release-dist "$RELEASE_COMMIT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: herdlink-release-${{ needs.prepare.outputs.tag }}
+          path: release-dist/*
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    # Preview can never publish. Only an approved main marker merge or
+    # normally pushed stable version tag proceeds after all checks.
+    if: github.repository == '8DE4732A/herdlink' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [prepare, assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: herdlink-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: herdlink-release-${{ needs.prepare.outputs.tag }}
+          path: dist
+      - name: Publish only the exact tested commit and verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          (cd dist && sha256sum -c SHA256SUMS)
+          # Do not mutate any existing release or assets, including drafts.
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite."
+            exit 1
+          fi
+          # Recheck current main ancestry via the API, including potential
+          # concurrent force pushes. Never tag an unmerged or unrelated ref.
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$RELEASE_COMMIT...main" --jq .status)"
+          [[ "$status" == ahead || "$status" == identical ]] || { echo "Tested commit is no longer in main history"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            [[ "$RELEASE_TAG" == v0.1.0 ]]
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+              # A GITHUB_TOKEN-created tag does not trigger another workflow.
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/tags/$RELEASE_TAG" -f sha="$RELEASE_COMMIT" >/dev/null
+            fi
+          else
+            [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]]
+          fi
+          # Resolve both annotated and lightweight tags, refusing a move/wrong target.
+          resolved="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)"
+          [[ "$resolved" == "$RELEASE_COMMIT" ]] || { echo "Release tag target changed"; exit 1; }
+          cat > notes.md <<'NOTES'
+          HerdLink connects Android to existing Herdr sessions through a self-hosted, stateless WS/WSS relay with end-to-end authenticated encryption.
+
+          Downloads:
+          - Linux amd64/arm64 and macOS amd64/arm64 CLI archives (Host/Relay and plugin).
+          - macOS Apple Silicon/Intel lightweight menu-bar apps. The ARM64 app is cross-built with the Apple SDK and verified for architecture, icon and ad-hoc code signature; ordinary desktop CI tests Apple Silicon natively. Packages are not notarized.
+          - Windows x64 native tray app and console CLI. Local native Herdr sessions are supported; WSL-hosted Herdr and saved SSH machine sharing require the Linux/macOS Host. The Windows tray executable is unsigned.
+
+          Verify the archives against SHA256SUMS before extracting. Existing relay deployments and paired Host identities remain compatible. Run the desktop tray or CLI/plugin, not both using the same identity. Remote access remains disabled until manually started from the tray.
+          NOTES
+          gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --verify-tag \
+            --title "HerdLink $RELEASE_TAG" --notes-file notes.md --generate-notes \
+            dist/herdlink-"$RELEASE_TAG"-*.tar.gz dist/herdlink-"$RELEASE_TAG"-*.zip dist/SHA256SUMS

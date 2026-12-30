@@ -145,3 +145,22 @@ Do not run two bridge processes with the same identity. The tray automatically c
 The small settings/QR page is served on a temporary **127.0.0.1-only** port with a short-lived single-use launch URL (30 seconds), exchanged for an independent HttpOnly SameSite=Strict session cookie scoped to a random path, exact Host check, exact POST Origin and CSRF check, bounded form input, no CORS, no external resources, no-store and no-referrer. The relay token is not rendered in settings and neither URLs nor terminal content are logged. Pairing QR/link deliberately contains enrollment material: keep it private and close the tab when finished. A browser may retain the one-time launch URL in its local history, but it cannot be reused after redemption or expiry; the settings cookie becomes invalid when the app quits. Local processes with the ability to observe or race a browser launch are outside the trusted local desktop boundary. The browser listener is never reachable from the relay. Private state uses mode 0700/0600 on macOS/Linux; Windows protects it with a current-user/System-only DACL and Windows file locks. Remote access is never enabled silently on app launch. This does not protect against malicious software already running as the same local user.
 
 Build locally on Mac with `CGO_ENABLED=1 go build -tags tray .`; on Windows with `go build -tags tray -ldflags="-H=windowsgui" -o HerdLink.exe .`. Without the tray tag the normal CLI/relay continues to build independently.
+
+
+## Versioned releases
+
+Download the matching package and `SHA256SUMS` from [GitHub Releases](https://github.com/8DE4732A/herdlink/releases). Stable releases package:
+
+- Linux amd64/arm64 and macOS Intel/Apple Silicon CLI tarballs (the `herdlink` Host/Relay binary, plugin manifest and documentation).
+- macOS Intel/Apple Silicon menu-bar `.app` archives, with application icon and ad-hoc code signature (not notarized).
+- Windows x64 desktop zip, containing the no-console `HerdLink.exe` tray app plus `herdlink-cli.exe` console binary for foreground Host/Relay and CLI commands. Windows background launchd/systemd service commands are not supported.
+
+Verify the downloaded filename against the release checksum before extracting. On macOS/Linux:
+
+```sh
+shasum -a 256 -c SHA256SUMS
+```
+
+(Download all listed assets to verify the whole file, or compare the individual archive's SHA256 with its matching line.) On Windows PowerShell, use `Get-FileHash <archive> -Algorithm SHA256` and compare the matching line. Existing relay and pairing identity do not change when upgrading.
+
+Maintainers: merge to main, then push a stable Git tag such as `v0.2.0` to build and publish a versioned release. The first release uses the one-time `.github/first-release-v0.1.0` merge marker, because a workflow-created tag does not trigger a second Actions run. The release workflow validates stable tag/version, main ancestry and exact tested commit, runs the core and desktop/browser suites, verifies and stages seven archives with checksums, then creates an immutable release. It refuses to repoint tags or overwrite existing releases/assets. Feature-branch runs are packaging previews only and cannot publish. Apple Silicon release bundles use the Intel runner's verified native Apple SDK arm64 cross-build to avoid ARM runner allocation delays; standalone desktop CI also runs native ARM tests.
