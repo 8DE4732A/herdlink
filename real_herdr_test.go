@@ -46,7 +46,7 @@ func TestRealHerdr(t *testing.T) {
 	if out, e := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(plugin, "herdlink"), ".").CombinedOutput(); e != nil {
 		t.Fatalf("plugin binary build: %v %s", e, out)
 	}
-	if out, e := exec.CommandContext(ctx, bin, "plugin", "link", "--enabled", plugin).CombinedOutput(); e != nil {
+	if out, e := exec.CommandContext(ctx, bin, "plugin", "link", plugin).CombinedOutput(); e != nil {
 		t.Fatalf("plugin link: %v %s", e, out)
 	}
 	cmd := exec.CommandContext(ctx, bin, "server")

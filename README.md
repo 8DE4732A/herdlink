@@ -28,6 +28,7 @@ Install source plugin (requires Go and git in PATH; install only trusted source/
 ```bash
 herdr plugin install 8DE4732A/herdlink
 ```
+For pre-merge PR acceptance, use `herdr plugin install 8DE4732A/herdlink --ref feature/mvp` instead (verified v0.9.5 CLI syntax).
 Until a version is published, for development checkout use `go build -o herdlink .` then `herdr plugin link "$PWD"`. For release tarball binaries, extract then locally `herdr plugin link "$PWD"`.
 
 Open plugin popup using:
@@ -60,7 +61,7 @@ go test -race ./...
 HERDLINK_REAL_HERDR=/absolute/path/to/herdr go test -v -run '^TestRealHerdr$'
 ```
 
-GitHub Actions runs race tests and a pinned Herdr v0.9.5 plugin startup/lifecycle + Unix socket/real PTY test and cross-builds linux/darwin amd64/arm64. See Actions artifacts; copy matching binary, verify checksum. Test fixtures cover unauthorized access, pairing expiry and atomic consumption, revocation, forged host key, malformed frames, Noise authentication, relay reconnect and explicit terminal observation/control. No real cloud VPS or mobile device access is required for these tests.
+GitHub Actions runs race tests and a pinned Herdr v0.9.5 plugin startup/lifecycle + Unix socket/real PTY test and cross-builds linux/darwin amd64/arm64. See Actions artifacts (GitHub sign-in is required; builds expire according to repository retention). Download the matching platform artifact, unzip it, extract the included tar.gz, verify checksum and link the extracted plugin directory. Test fixtures cover unauthorized access, pairing expiry and atomic consumption, revocation, forged host key, malformed frames, Noise authentication, relay reconnect and explicit terminal observation/control. No real cloud VPS or mobile device access is required for these tests.
 
 For cross-language testing, opt into the isolated loopback TLS fixture: set `HERDLINK_INTEROP_DIR` to a new private directory, then start `go test -v -run '^TestInteropServer$' -timeout=3m`. The fixture emits only local test credentials/certificate there and uses fake Herdr; run the Android repository's opt-in JVM interop test in the same network namespace. The Android test signals completion with a `done` file. Never reuse the fixture credentials for deployment.
 
